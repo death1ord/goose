@@ -20,6 +20,7 @@ import (
 	goosefix "goose/internal/fix"
 	"goose/internal/gitx"
 	"goose/internal/health"
+	"goose/internal/pprof"
 	"goose/internal/report"
 	"goose/internal/version"
 )
@@ -506,13 +507,79 @@ func runDupes(ctx context.Context, f *Flags) int {
 		f.Args = f.Args[1:]
 	}
 
+	opts, err := buildDupesOptions(f, cfg)
+	if err != nil {
+		return usage(err)
+	}
+	changed, err := changedScope(f, ec)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
+	}
+	res := ec.Dupes(opts, changed)
+	if changed != nil {
+		filterDupesByChanged(res, changed)
+	}
+	if target := f.Extra["--trace"]; target != "" {
+		return traceDupes(res, target)
+	}
+
+	st, err := applyDupesBaseline(f, res)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
+	}
+	threshold := cfg.Duplicates.Threshold
+	if v := f.Extra["--threshold"]; v != "" {
+		if t, _ := strconv.ParseFloat(v, 64); t > 0 {
+			threshold = t
+		}
+	}
+	top, _ := strconv.Atoi(f.Extra["--top"])
+	if top > 0 && f.GroupBy != "" {
+		return usage(ErrUsage{"--top and --group-by cannot be combined on dupes"})
+	}
+	own, err := buildOwnership(f, ec, cfg)
+	if err != nil {
+		if _, isUsage := err.(ErrUsage); isUsage {
+			return usage(err)
+		}
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
+	}
+	f.Ownership = own
+	elapsedMS := max(time.Since(start).Milliseconds(), 1)
+	doc := res.Doc(threshold, f.FailOnIssues, opts.Fragments, elapsedMS)
+	doc.ElapsedMS = elapsedMS
+	writeSarifSidecar(f, doc, cfg.Root)
+	if st != nil {
+		doc.Envelope["baseline_staleness"] = st
+	}
+	if f.FailOnStaleBaseline && st != nil && st.StaleEntries > 0 {
+		doc.Gates["stale-baseline"] = &report.Gate{Status: "failed", Enforced: true, Observed: st.StaleEntries, Threshold: 0}
+	}
+
+	if f.Format == "human" {
+		return emitDupesHuman(f, res, own, threshold, top, st)
+	}
+	if top > 0 && top < len(res.Groups) {
+		doc2 := (&dupes.Result{Groups: res.Groups[:top], Families: res.Families, Stats: res.Stats}).Doc(threshold, f.FailOnIssues, opts.Fragments, elapsedMS)
+		doc2.Envelope["clone_groups_shown"] = top
+		doc2.Envelope["clone_groups_omitted"] = len(res.Groups) - top
+		doc2.ElapsedMS = elapsedMS
+		doc = doc2
+	}
+	return emit(f, doc, cfg.Root, true)
+}
+
+func buildDupesOptions(f *Flags, cfg *config.Config) (dupes.Options, error) {
 	opts := dupes.FromConfig(cfg)
 	if v := f.Extra["--mode"]; v != "" {
 		switch v {
 		case "strict", "mild", "weak", "semantic":
 			opts.Mode = dupes.Mode(v)
 		default:
-			return usage(ErrUsage{"--mode must be strict, mild, weak, or semantic"})
+			return opts, ErrUsage{"--mode must be strict, mild, weak, or semantic"}
 		}
 	}
 	for _, pair := range []struct {
@@ -528,15 +595,9 @@ func runDupes(ctx context.Context, f *Flags) int {
 			*pair.dst = n
 		}
 	}
-	if opts.MinOccurrences < 2 {
-		opts.MinOccurrences = 2
-	}
-	if opts.MinTokens < 8 {
-		opts.MinTokens = 8
-	}
-	if opts.MinLines < 2 {
-		opts.MinLines = 2
-	}
+	opts.MinOccurrences = max(opts.MinOccurrences, 2)
+	opts.MinTokens = max(opts.MinTokens, 8)
+	opts.MinLines = max(opts.MinLines, 2)
 	opts.SkipLocal = opts.SkipLocal || f.BoolExtra["--skip-local"]
 	if f.BoolExtra["--no-ignore-imports"] {
 		opts.IgnoreImports = false
@@ -547,140 +608,64 @@ func runDupes(ctx context.Context, f *Flags) int {
 	if f.Path != "" {
 		opts.PathScope = f.Path
 	}
-	changed, err := changedScope(f, ec)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "goose:", err)
-		return 2
-	}
-	diffScoped := changed != nil
-	res := ec.Dupes(opts, changed)
-	if diffScoped {
-		var kept []dupes.Group
-		for _, g := range res.Groups {
-			match := false
-			for _, inst := range g.Instances {
-				if changed[inst.Path] {
-					match = true
-					break
-				}
-			}
-			if match {
+	return opts, nil
+}
+
+func filterDupesByChanged(res *dupes.Result, changed map[string]bool) {
+	var kept []dupes.Group
+	for _, g := range res.Groups {
+		for _, inst := range g.Instances {
+			if changed[inst.Path] {
 				kept = append(kept, g)
+				break
 			}
 		}
-		res.Groups = kept
-		res.Stats.CloneGroups = len(kept)
 	}
+	res.Groups = kept
+	res.Stats.CloneGroups = len(kept)
+}
 
-	if target := f.Extra["--trace"]; target != "" {
-		return traceDupes(res, target)
-	}
-
+func applyDupesBaseline(f *Flags, res *dupes.Result) (*dupes.Staleness, error) {
 	var st *dupes.Staleness
 	if f.Baseline != "" {
 		b, err := dupes.LoadBaseline(f.Baseline)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "goose:", err)
-			return 2
+			return nil, err
 		}
 		n := dupes.ApplyBaseline(res, b)
 		st = &dupes.Staleness{BaselineEntries: len(b.Entries), StaleEntries: n, CurrentEntries: len(res.Groups)}
 	}
 	if f.SaveBaseline != "" {
 		if err := dupes.SaveBaseline(f.SaveBaseline, res, version.Version); err != nil {
-			fmt.Fprintln(os.Stderr, "goose: cannot save baseline:", err)
-			return 2
+			return nil, fmt.Errorf("cannot save baseline: %w", err)
 		}
 		if !f.Quiet {
 			fmt.Fprintf(os.Stderr, "Baseline saved to %s\n", f.SaveBaseline)
 		}
 	}
+	return st, nil
+}
 
-	threshold := 0.0
-	if v := f.Extra["--threshold"]; v != "" {
-		threshold, _ = strconv.ParseFloat(v, 64)
+func emitDupesHuman(f *Flags, res *dupes.Result, own *report.Ownership, threshold float64, top int, st *dupes.Staleness) int {
+	switch {
+	case f.SummaryOnly:
+		fmt.Printf("%d clone groups · %d lines (%.2f%%) duplicated across %d files (%d analyzed)\n",
+			res.Stats.CloneGroups, res.Stats.DuplicatedLines, res.Stats.DuplicationPercentage,
+			res.Stats.FilesWithDuplication, res.Stats.FilesAnalyzed)
+	case own != nil:
+		fmt.Print(dupesGroupedHuman(res, own))
+	case top > 0 && len(res.Groups) > top:
+		fmt.Print(dupesHuman(top, 0, f.ChangedSince, res.Stats, res.Groups, true))
+	default:
+		fmt.Print(dupesHuman(0, 0, f.ChangedSince, res.Stats, res.Groups, false))
 	}
-	if threshold <= 0 {
-		threshold = cfg.Duplicates.Threshold
+	if st != nil && st.StaleEntries*4 >= st.BaselineEntries && st.BaselineEntries > 0 {
+		fmt.Fprintf(os.Stderr, "goose: %d of %d baseline entries no longer match anything; save the baseline again.\n", st.StaleEntries, st.BaselineEntries)
 	}
-	top := 0
-	if v := f.Extra["--top"]; v != "" {
-		top, _ = strconv.Atoi(v)
+	if groupDupesFails(threshold, res, f, st) {
+		return 1
 	}
-	if top > 0 && f.GroupBy != "" {
-		return usage(ErrUsage{"--top and --group-by cannot be combined on dupes"})
-	}
-	own, err := buildOwnership(f, ec, cfg)
-	if err != nil {
-		if _, isUsage := err.(ErrUsage); isUsage {
-			return usage(err)
-		}
-		fmt.Fprintln(os.Stderr, "goose:", err)
-		return 2
-	}
-	f.Ownership = own
-	elapsedMS := time.Since(start).Milliseconds()
-	if elapsedMS < 1 {
-		elapsedMS = 1
-	}
-	doc := res.Doc(threshold, f.FailOnIssues, opts.Fragments, elapsedMS)
-	doc.ElapsedMS = elapsedMS
-	writeSarifSidecar(f, doc, cfg.Root)
-	if st != nil {
-		doc.Envelope["baseline_staleness"] = st
-	}
-	if f.FailOnStaleBaseline && st != nil && st.StaleEntries > 0 {
-		doc.Gates["stale-baseline"] = &report.Gate{Status: "failed", Enforced: true, Observed: st.StaleEntries, Threshold: 0}
-	}
-
-	if f.Format == "human" {
-		if f.SummaryOnly {
-			fmt.Printf("%d clone groups · %d lines (%.2f%%) duplicated across %d files (%d analyzed)\n",
-				res.Stats.CloneGroups, res.Stats.DuplicatedLines, res.Stats.DuplicationPercentage,
-				res.Stats.FilesWithDuplication, res.Stats.FilesAnalyzed)
-		} else if own != nil {
-			fmt.Print(dupesGroupedHuman(res, own))
-			if st != nil && st.StaleEntries*4 >= st.BaselineEntries && st.BaselineEntries > 0 {
-				fmt.Fprintf(os.Stderr, "goose: %d of %d baseline entries no longer match anything; save the baseline again.\n", st.StaleEntries, st.BaselineEntries)
-			}
-			if groupDupesFails(threshold, res, f, st) {
-				return 1
-			}
-			return 0
-		} else if top > 0 && len(res.Groups) > top {
-			fmt.Print(dupesHuman(top, 0, f.ChangedSince, res.Stats, res.Groups, true))
-		} else {
-			fmt.Print(dupesHuman(0, 0, f.ChangedSince, res.Stats, res.Groups, false))
-		}
-		if st != nil && st.StaleEntries*4 >= st.BaselineEntries && st.BaselineEntries > 0 {
-			fmt.Fprintf(os.Stderr, "goose: %d of %d baseline entries no longer match anything; save the baseline again.\n", st.StaleEntries, st.BaselineEntries)
-		}
-		mark := "✓"
-		if threshold > 0 && res.Stats.DuplicationPercentage > threshold {
-			fmt.Fprintf(os.Stderr, "Duplication (%.1f%%) exceeds threshold (%.1f%%)\n", res.Stats.DuplicationPercentage, threshold)
-			mark = "✗"
-			_ = mark
-			return 1
-		}
-		if f.FailOnIssues && len(res.Groups) > 0 {
-			return 1
-		}
-		if f.FailOnStaleBaseline && st != nil && st.StaleEntries > 0 {
-			return 1
-		}
-		return 0
-	}
-	if top > 0 {
-		// A presentation cap: keep the top groups for non-human formats too.
-		if top < len(res.Groups) {
-			doc2 := (&dupes.Result{Groups: res.Groups[:top], Families: res.Families, Stats: res.Stats}).Doc(threshold, f.FailOnIssues, opts.Fragments, elapsedMS)
-			doc2.Envelope["clone_groups_shown"] = top
-			doc2.Envelope["clone_groups_omitted"] = len(res.Groups) - top
-			doc2.ElapsedMS = elapsedMS
-			doc = doc2
-		}
-	}
-	return emit(f, doc, cfg.Root, true)
+	return 0
 }
 
 // groupDupesFails applies the fallow exit rules under a grouped human run.
@@ -1090,75 +1075,13 @@ func runHealth(ctx context.Context, f *Flags) int {
 		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
 	}
-	diffScoped := changed != nil
 	if len(f.Args) > 0 && f.Path == "" {
 		f.Path = f.Args[0]
 		f.Args = f.Args[1:]
 	}
-	opts := health.Options{
-		Complexity:   true,
-		FileScores:   true,
-		Hotspots:     true,
-		Targets:      true,
-		CoverageGaps: f.BoolExtra["--coverage-gaps"],
-		Score:        f.Score,
-		MinScore:     f.MinScore,
-		MinSeverity:  f.MinSeverity,
-		ReportOnly:   f.BoolExtra["--report-only"],
-		Production:   f.Production || cfg.ProdFor("health"),
-	}
-	for _, s := range f.Skip {
-		switch s {
-		case "complexity":
-			opts.Complexity = false
-		case "files", "file-scores":
-			opts.FileScores = false
-		case "hotspots":
-			opts.Hotspots = false
-		case "targets":
-			opts.Targets = false
-		case "score":
-			opts.Score = false
-		}
-	}
-	if len(f.Only) > 0 {
-		opts.Complexity, opts.FileScores, opts.Hotspots, opts.Targets = false, false, false, false
-		for _, s := range f.Only {
-			switch s {
-			case "complexity":
-				opts.Complexity = true
-			case "files", "file-scores":
-				opts.FileScores = true
-			case "hotspots":
-				opts.Hotspots = true
-			case "targets":
-				opts.Targets = true
-			case "score":
-				opts.Score = true
-			}
-		}
-	}
-
-	// The score weighs dead-code and architecture signals; run the cheap
-	// parts of those analyses to feed it.
-	var unusedDeps, cycles *int
-	if opts.Score {
-		doc := ec.DeadCode(deadcode.Options{Production: cfg.ProdFor("dead-code")})
-		n := 0
-		for _, x := range doc.Findings {
-			if !x.Hidden && x.Kind == "unused-dependency" {
-				n++
-			}
-		}
-		unusedDeps = &n
-		c := len(ec.Graph.Cycles())
-		cycles = &c
-	}
-
-	minCommits := 0
-	if v := f.Extra["--min-commits"]; v != "" {
-		minCommits, _ = strconv.Atoi(v)
-	}
+	opts := buildHealthOptions(f, cfg)
+	unusedDeps, cycles := computeHealthScoreSignals(ec, cfg, opts)
+	minCommits, _ := strconv.Atoi(f.Extra["--min-commits"])
 	res := ec.Health(engine.HealthInput{
 		Options:         opts,
 		Coverage:        f.Extra["--coverage"],
@@ -1170,124 +1093,16 @@ func runHealth(ctx context.Context, f *Flags) int {
 	if f.Path != "" {
 		scopeHealth(res, f.Path)
 	}
-	if diffScoped {
-		filterF := func(in []health.Finding) []health.Finding {
-			var out []health.Finding
-			for _, x := range in {
-				if changed[x.Path] {
-					out = append(out, x)
-				}
-			}
-			return out
-		}
-		filterFS := func(in []health.FileScore) []health.FileScore {
-			var out []health.FileScore
-			for _, x := range in {
-				if changed[x.Path] {
-					out = append(out, x)
-				}
-			}
-			return out
-		}
-		filterHS := func(in []health.Hotspot) []health.Hotspot {
-			var out []health.Hotspot
-			for _, x := range in {
-				if changed[x.Path] {
-					out = append(out, x)
-				}
-			}
-			return out
-		}
-		filterTS := func(in []health.Target) []health.Target {
-			var out []health.Target
-			for _, x := range in {
-				if changed[x.Path] {
-					out = append(out, x)
-				}
-			}
-			return out
-		}
-		res.Findings = filterF(res.Findings)
-		res.LargeFuncs = filterF(res.LargeFuncs)
-		res.FileScores = filterFS(res.FileScores)
-		res.Hotspots = filterHS(res.Hotspots)
-		res.Targets = filterTS(res.Targets)
-		if res.Gaps != nil {
-			var keptFiles []health.UntestedFile
-			for _, uf := range res.Gaps.Files {
-				if changed[uf.Path] {
-					keptFiles = append(keptFiles, uf)
-				}
-			}
-			var keptExports []health.UntestedExport
-			for _, ue := range res.Gaps.Exports {
-				if changed[ue.Path] {
-					keptExports = append(keptExports, ue)
-				}
-			}
-			res.Gaps.Files = keptFiles
-			res.Gaps.Exports = keptExports
-			res.Gaps.Summary.UntestedFiles = len(keptFiles)
-			res.Gaps.Summary.UntestedExports = len(keptExports)
-		}
-		res.AboveCeiling = len(res.Findings)
+	if changed != nil {
+		filterHealthResult(res, func(p string) bool { return changed[p] }, true)
 	}
-
-	if f.Baseline != "" {
-		data, err := os.ReadFile(f.Baseline)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "goose:", err)
-			return 2
-		}
-		var b struct {
-			Kind    string         `json:"kind"`
-			Entries map[string]int `json:"entries"`
-		}
-		if err := json.Unmarshal(data, &b); err != nil {
-			fmt.Fprintln(os.Stderr, "goose: invalid health baseline:", err)
-			return 2
-		}
-		var kept []health.Finding
-		for _, hf := range res.Findings {
-			k1 := hf.Path + ":" + hf.Name
-			k2 := hf.Path + "|" + hf.Name
-			if b.Entries[k1] > 0 {
-				b.Entries[k1]--
-				continue
-			}
-			if b.Entries[k2] > 0 {
-				b.Entries[k2]--
-				continue
-			}
-			kept = append(kept, hf)
-		}
-		res.Findings = kept
-		res.AboveCeiling = len(kept)
+	if err := applyHealthBaseline(f, res); err != nil {
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
 	}
-	if f.SaveBaseline != "" {
-		entries := map[string]int{}
-		for _, hf := range res.Findings {
-			entries[hf.Path+":"+hf.Name]++
-		}
-		b := struct {
-			Kind    string         `json:"kind"`
-			Entries map[string]int `json:"entries"`
-		}{
-			Kind:    "health",
-			Entries: entries,
-		}
-		data, err := json.MarshalIndent(b, "", "  ")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "goose: cannot marshal baseline:", err)
-			return 2
-		}
-		if err := os.WriteFile(f.SaveBaseline, data, 0644); err != nil {
-			fmt.Fprintln(os.Stderr, "goose: cannot save baseline:", err)
-			return 2
-		}
-		if !f.Quiet {
-			fmt.Fprintf(os.Stderr, "Baseline saved to %s\n", f.SaveBaseline)
-		}
+	if err := saveHealthBaseline(f, res); err != nil {
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
 	}
 	own, err := buildOwnership(f, ec, cfg)
 	if err != nil {
@@ -1312,41 +1127,161 @@ func runHealth(ctx context.Context, f *Flags) int {
 		f.GroupFilter = gf
 	}
 
-	top := 0
-	if v := f.Extra["--top"]; v != "" {
-		top, _ = strconv.Atoi(v)
+	top, _ := strconv.Atoi(f.Extra["--top"])
+	trend, baseline, err := loadHealthTrend(f, cfg, res)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
 	}
-
-	// Snapshot trend: the baseline loads before any save so a trend never
-	// compares a run against its own snapshot (fallow ordering).
-	var trend *health.Trend
-	var baseline *health.TrendBaseline
-	if f.Trend {
-		if f.ChangedSince != "" && !f.Quiet {
-			fmt.Fprintln(os.Stderr, "goose: warning: --trend comparison may be inaccurate with --changed-since; snapshots are typically from full-project runs")
-		}
-		bl, terr := health.LoadTrendBaseline(cfg.Root, f.TrendFrom)
-		if terr != nil {
-			fmt.Fprintln(os.Stderr, "goose:", terr)
-			return 2
-		}
-		baseline = bl
-		for _, p := range bl.Unreadable {
-			fmt.Fprintf(os.Stderr, "goose: warning: skipping unreadable snapshot %s\n", p)
-		}
-		if bl.Snapshot != nil {
-			trend = health.BuildTrend(bl.Snapshot, bl.SnapshotsLoaded, res)
-		} else if !f.Quiet {
-			fmt.Fprintln(os.Stderr, "goose: no snapshots found. Run `goose health --save-snapshot` to save a baseline, then use --trend on subsequent runs to track progress.")
-		}
-	}
-
 	if err := saveHealthSnapshot(f, ec, cfg, res, own, groupBodies, groupOrder, groupFilter); err != nil {
 		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
 	}
 
-	view := report.HealthView{
+	view := buildHealthView(f, cfg, opts, res, trend, baseline, top)
+	return emitHealthOutput(f, cfg, opts, res, view, own, groupBodies, groupOrder, groupOwners, groupFilter, trend)
+}
+
+func buildHealthOptions(f *Flags, cfg *config.Config) health.Options {
+	opts := health.Options{
+		Complexity:   true,
+		FileScores:   true,
+		Hotspots:     true,
+		Targets:      true,
+		CoverageGaps: f.BoolExtra["--coverage-gaps"],
+		Score:        f.Score,
+		MinScore:     f.MinScore,
+		MinSeverity:  f.MinSeverity,
+		ReportOnly:   f.BoolExtra["--report-only"],
+		Production:   f.Production || cfg.ProdFor("health"),
+	}
+	for _, s := range f.Skip {
+		setHealthSection(&opts, s, false)
+	}
+	if len(f.Only) > 0 {
+		opts.Complexity, opts.FileScores, opts.Hotspots, opts.Targets = false, false, false, false
+		for _, s := range f.Only {
+			setHealthSection(&opts, s, true)
+		}
+	}
+	return opts
+}
+
+func setHealthSection(opts *health.Options, name string, enabled bool) {
+	switch name {
+	case "complexity":
+		opts.Complexity = enabled
+	case "files", "file-scores":
+		opts.FileScores = enabled
+	case "hotspots":
+		opts.Hotspots = enabled
+	case "targets":
+		opts.Targets = enabled
+	case "score":
+		opts.Score = enabled
+	}
+}
+
+func computeHealthScoreSignals(ec *engine.Context, cfg *config.Config, opts health.Options) (unusedDeps, cycles *int) {
+	if !opts.Score {
+		return nil, nil
+	}
+	doc := ec.DeadCode(deadcode.Options{Production: cfg.ProdFor("dead-code")})
+	n := 0
+	for _, x := range doc.Findings {
+		if !x.Hidden && x.Kind == "unused-dependency" {
+			n++
+		}
+	}
+	c := len(ec.Graph.Cycles())
+	return &n, &c
+}
+
+func applyHealthBaseline(f *Flags, res *health.Result) error {
+	if f.Baseline == "" {
+		return nil
+	}
+	data, err := os.ReadFile(f.Baseline)
+	if err != nil {
+		return err
+	}
+	var b struct {
+		Kind    string         `json:"kind"`
+		Entries map[string]int `json:"entries"`
+	}
+	if err := json.Unmarshal(data, &b); err != nil {
+		return fmt.Errorf("invalid health baseline: %w", err)
+	}
+	var kept []health.Finding
+	for _, hf := range res.Findings {
+		if consumeBaselineKey(b.Entries, hf.Path+":"+hf.Name) || consumeBaselineKey(b.Entries, hf.Path+"|"+hf.Name) {
+			continue
+		}
+		kept = append(kept, hf)
+	}
+	res.Findings = kept
+	res.AboveCeiling = len(kept)
+	return nil
+}
+
+func consumeBaselineKey(entries map[string]int, key string) bool {
+	if entries[key] > 0 {
+		entries[key]--
+		return true
+	}
+	return false
+}
+
+func saveHealthBaseline(f *Flags, res *health.Result) error {
+	if f.SaveBaseline == "" {
+		return nil
+	}
+	entries := map[string]int{}
+	for _, hf := range res.Findings {
+		entries[hf.Path+":"+hf.Name]++
+	}
+	b := struct {
+		Kind    string         `json:"kind"`
+		Entries map[string]int `json:"entries"`
+	}{Kind: "health", Entries: entries}
+	data, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return fmt.Errorf("cannot marshal baseline: %w", err)
+	}
+	if err := os.WriteFile(f.SaveBaseline, data, 0644); err != nil {
+		return fmt.Errorf("cannot save baseline: %w", err)
+	}
+	if !f.Quiet {
+		fmt.Fprintf(os.Stderr, "Baseline saved to %s\n", f.SaveBaseline)
+	}
+	return nil
+}
+
+func loadHealthTrend(f *Flags, cfg *config.Config, res *health.Result) (*health.Trend, *health.TrendBaseline, error) {
+	if !f.Trend {
+		return nil, nil, nil
+	}
+	if f.ChangedSince != "" && !f.Quiet {
+		fmt.Fprintln(os.Stderr, "goose: warning: --trend comparison may be inaccurate with --changed-since; snapshots are typically from full-project runs")
+	}
+	bl, err := health.LoadTrendBaseline(cfg.Root, f.TrendFrom)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, p := range bl.Unreadable {
+		fmt.Fprintf(os.Stderr, "goose: warning: skipping unreadable snapshot %s\n", p)
+	}
+	if bl.Snapshot != nil {
+		return health.BuildTrend(bl.Snapshot, bl.SnapshotsLoaded, res), bl, nil
+	}
+	if !f.Quiet {
+		fmt.Fprintln(os.Stderr, "goose: no snapshots found. Run `goose health --save-snapshot` to save a baseline, then use --trend on subsequent runs to track progress.")
+	}
+	return nil, bl, nil
+}
+
+func buildHealthView(f *Flags, cfg *config.Config, opts health.Options, res *health.Result, trend *health.Trend, baseline *health.TrendBaseline, top int) report.HealthView {
+	return report.HealthView{
 		Res: res, Cfg: cfg, Trend: trend, TrendBaseline: baseline,
 		Sections: report.HealthSections{
 			Complexity:   opts.Complexity,
@@ -1373,11 +1308,14 @@ func runHealth(ctx context.Context, f *Flags) int {
 		// (validateRunFlags refuses them together).
 		TableCap: top,
 	}
+}
 
+func emitHealthOutput(f *Flags, cfg *config.Config, opts health.Options, res *health.Result, view report.HealthView, own *report.Ownership, groupBodies map[string]*health.Result, groupOrder []string, groupOwners map[string][]string, groupFilter *report.GroupFilter, trend *health.Trend) int {
 	if f.SarifFile != "" {
-		writeSarifSidecar(f, report.HealthDoc(view), cfg.Root)
+		sdoc := report.HealthDoc(view)
+		_ = applyPprofWeighting(f, cfg.Root, sdoc)
+		writeSarifSidecar(f, sdoc, cfg.Root)
 	}
-
 	switch f.Format {
 	case "json":
 		if own != nil {
@@ -1412,12 +1350,15 @@ func runHealth(ctx context.Context, f *Flags) int {
 		writeOutput(f, report.HealthHuman(view))
 	default:
 		doc := report.HealthDoc(view)
+		if err := applyPprofWeighting(f, cfg.Root, doc); err != nil {
+			fmt.Fprintln(os.Stderr, "goose:", err)
+			return 2
+		}
 		if trend != nil {
 			doc.Envelope["health_trend"] = trend
 		}
 		return emit(f, doc, cfg.Root, true)
 	}
-
 	if opts.ReportOnly {
 		return 0
 	}
@@ -1520,50 +1461,9 @@ func healthGroupBodies(ec *engine.Context, opts health.Options, f *Flags, cfg *c
 // a positional path scope on fallow health.
 func scopeHealth(res *health.Result, prefix string) {
 	prefix = strings.TrimSuffix(prefix, "/")
-	inPath := func(p string) bool {
+	filterHealthResult(res, func(p string) bool {
 		return p == prefix || strings.HasPrefix(p, prefix+"/")
-	}
-	filterF := func(in []health.Finding) []health.Finding {
-		out := in[:0:0]
-		for _, x := range in {
-			if inPath(x.Path) {
-				out = append(out, x)
-			}
-		}
-		return out
-	}
-	filterFS := func(in []health.FileScore) []health.FileScore {
-		out := in[:0:0]
-		for _, x := range in {
-			if inPath(x.Path) {
-				out = append(out, x)
-			}
-		}
-		return out
-	}
-	filterHS := func(in []health.Hotspot) []health.Hotspot {
-		out := in[:0:0]
-		for _, x := range in {
-			if inPath(x.Path) {
-				out = append(out, x)
-			}
-		}
-		return out
-	}
-	filterTS := func(in []health.Target) []health.Target {
-		out := in[:0:0]
-		for _, x := range in {
-			if inPath(x.Path) {
-				out = append(out, x)
-			}
-		}
-		return out
-	}
-	res.Findings = filterF(res.Findings)
-	res.LargeFuncs = filterF(res.LargeFuncs)
-	res.FileScores = filterFS(res.FileScores)
-	res.Hotspots = filterHS(res.Hotspots)
-	res.Targets = filterTS(res.Targets)
+	}, false)
 	n := 0
 	for _, f := range res.Findings {
 		if len(f.Exceeded) > 0 {
@@ -1572,6 +1472,33 @@ func scopeHealth(res *health.Result, prefix string) {
 	}
 	res.AboveCeiling = n
 	res.FilesScored = len(res.FileScores)
+}
+
+func filterSliceByPath[T any](in []T, pathOf func(T) string, keep func(string) bool) []T {
+	var out []T
+	for _, x := range in {
+		if keep(pathOf(x)) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func filterHealthResult(res *health.Result, keep func(string) bool, includeGaps bool) {
+	res.Findings = filterSliceByPath(res.Findings, func(x health.Finding) string { return x.Path }, keep)
+	res.LargeFuncs = filterSliceByPath(res.LargeFuncs, func(x health.Finding) string { return x.Path }, keep)
+	res.FileScores = filterSliceByPath(res.FileScores, func(x health.FileScore) string { return x.Path }, keep)
+	res.Hotspots = filterSliceByPath(res.Hotspots, func(x health.Hotspot) string { return x.Path }, keep)
+	res.Targets = filterSliceByPath(res.Targets, func(x health.Target) string { return x.Path }, keep)
+	if includeGaps {
+		if res.Gaps != nil {
+			res.Gaps.Files = filterSliceByPath(res.Gaps.Files, func(x health.UntestedFile) string { return x.Path }, keep)
+			res.Gaps.Exports = filterSliceByPath(res.Gaps.Exports, func(x health.UntestedExport) string { return x.Path }, keep)
+			res.Gaps.Summary.UntestedFiles = len(res.Gaps.Files)
+			res.Gaps.Summary.UntestedExports = len(res.Gaps.Exports)
+		}
+		res.AboveCeiling = len(res.Findings)
+	}
 }
 
 // dupesHuman renders the terminal clone listing.
@@ -1710,50 +1637,7 @@ func runAnalysis(ctx context.Context, f *Flags, kind string) int {
 	if isFullSuite {
 		mergeHealthAndDupes(f, ec, cfg, doc)
 	}
-	categoryFlags := []string{
-		"--unused-files", "--unused-exports", "--unused-unexported",
-		"--unused-types", "--unused-fields", "--unused-methods",
-		"--unused-deps", "--unlisted-deps", "--unresolved", "--stale-suppressions",
-	}
-	hasCategoryFilter := false
-	for _, flag := range categoryFlags {
-		if f.BoolExtra[flag] {
-			hasCategoryFilter = true
-			break
-		}
-	}
-	if hasCategoryFilter {
-		var kept []*report.Finding
-		for _, x := range doc.Findings {
-			match := false
-			switch {
-			case f.BoolExtra["--unused-files"] && (x.Rule == "unused-files" || x.Kind == "unused-file"):
-				match = true
-			case f.BoolExtra["--unused-exports"] && (x.Rule == "unused-exports" || x.Kind == "unused-export"):
-				match = true
-			case f.BoolExtra["--unused-unexported"] && (x.Rule == "unused-unexported" || x.Kind == "unused-unexported"):
-				match = true
-			case f.BoolExtra["--unused-types"] && (x.Rule == "unused-types" || x.Kind == "unused-type"):
-				match = true
-			case f.BoolExtra["--unused-fields"] && (x.Rule == "unused-fields" || x.Kind == "unused-field"):
-				match = true
-			case f.BoolExtra["--unused-methods"] && (x.Rule == "unused-methods" || x.Kind == "unused-method"):
-				match = true
-			case f.BoolExtra["--unused-deps"] && (x.Rule == "unused-dependencies" || x.Rule == "unused-test-dependencies" || x.Kind == "unused-dependency" || x.Kind == "unused-test-dependency"):
-				match = true
-			case f.BoolExtra["--unlisted-deps"] && (x.Rule == "unlisted-dependencies" || x.Kind == "unlisted-dependency"):
-				match = true
-			case f.BoolExtra["--unresolved"] && (x.Rule == "unresolved-imports" || x.Kind == "unresolved-import"):
-				match = true
-			case f.BoolExtra["--stale-suppressions"] && (x.Rule == "stale-suppressions" || x.Kind == "stale-suppression"):
-				match = true
-			}
-			if match {
-				kept = append(kept, x)
-			}
-		}
-		doc.Findings = kept
-	}
+	filterDeadCodeCategories(f, doc)
 	// Positional arguments after the command are a path scope, like fallow.
 	if len(f.Args) > 0 && f.Path == "" {
 		f.Path = f.Args[0]
@@ -1764,6 +1648,10 @@ func runAnalysis(ctx context.Context, f *Flags, kind string) int {
 	}
 	if !isFullSuite {
 		applyArchitectureOnlySkip(f, doc)
+	}
+	if err := applyPprofWeighting(f, cfg.Root, doc); err != nil {
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
 	}
 	baselinePass(f, doc, cfg.Root)
 	own, err := buildOwnership(f, ec, cfg)
@@ -1785,6 +1673,41 @@ func runAnalysis(ctx context.Context, f *Flags, kind string) int {
 	}
 	doc.ElapsedMS = ms
 	return emit(f, doc, cfg.Root, true)
+}
+
+var deadCodeCategoryFilters = map[string]map[string]bool{
+	"--unused-files":       {"unused-files": true, "unused-file": true},
+	"--unused-exports":     {"unused-exports": true, "unused-export": true},
+	"--unused-unexported":  {"unused-unexported": true},
+	"--unused-types":       {"unused-types": true, "unused-type": true},
+	"--unused-fields":      {"unused-fields": true, "unused-field": true},
+	"--unused-methods":     {"unused-methods": true, "unused-method": true},
+	"--unused-deps":        {"unused-dependencies": true, "unused-test-dependencies": true, "unused-dependency": true, "unused-test-dependency": true},
+	"--unlisted-deps":      {"unlisted-dependencies": true, "unlisted-dependency": true},
+	"--unresolved":         {"unresolved-imports": true, "unresolved-import": true},
+	"--stale-suppressions": {"stale-suppressions": true, "stale-suppression": true},
+}
+
+func filterDeadCodeCategories(f *Flags, doc *report.Doc) {
+	allowed := map[string]bool{}
+	for flag, rules := range deadCodeCategoryFilters {
+		if !f.BoolExtra[flag] {
+			continue
+		}
+		for k := range rules {
+			allowed[k] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return
+	}
+	var kept []*report.Finding
+	for _, x := range doc.Findings {
+		if allowed[x.Rule] || allowed[x.Kind] {
+			kept = append(kept, x)
+		}
+	}
+	doc.Findings = kept
 }
 
 func mergeHealthAndDupes(f *Flags, ec *engine.Context, cfg *config.Config, doc *report.Doc) {
@@ -1876,6 +1799,32 @@ func shouldIncludeEngine(f *Flags, name string) bool {
 		}
 	}
 	return false
+}
+
+func applyPprofWeighting(f *Flags, root string, doc *report.Doc) error {
+	if len(f.PprofFiles) == 0 || doc == nil {
+		return nil
+	}
+	var loaded []*pprof.Profile
+	for _, p := range f.PprofFiles {
+		path := p
+		if !filepath.IsAbs(path) && root != "" {
+			if _, err := os.Stat(path); err != nil {
+				path = filepath.Join(root, path)
+			}
+		}
+		prof, err := pprof.Load(path, root)
+		if err != nil {
+			return fmt.Errorf("cannot load pprof profile %s: %w", p, err)
+		}
+		loaded = append(loaded, prof)
+	}
+	merged := pprof.Merge(loaded)
+	if merged == nil {
+		return nil
+	}
+	merged.AnnotateFindings(doc.Findings, 1.0)
+	return nil
 }
 
 // scopeFilter narrows findings to --changed-since / --diff-file / --diff-stdin
@@ -2071,40 +2020,58 @@ Run 'goose <command> --help' for command flags. Global flags:
 // ---------------------------------------------------------------------------
 
 var explanations = map[string]string{
-	"unused-file":             "A file is unused when no entry point can reach its package by\nimport. Entry points are main packages and --root config entries.",
-	"unused-export":           "An export is unused when no other package references it. Entry\npackages keep their exports by default, because a host or a plugin\nreads them by path.",
-	"unused-unexported":       "An unexported symbol is unused when nothing in its own package\nreads it. Interface implementations and used interfaces keep their\nmethods.",
-	"unused-field":            "A struct field is unused when code never reads or writes it, and no\nreflect-based marshal reaches this type through a struct tag.",
-	"unused-method":           "A method is unused when nothing calls it and no used interface or\nimplementor keeps it alive.",
-	"unused-dependency":       "A dependency is unused when no file imports it. Test-only imports\ncount as used in non-production runs.",
-	"unlisted-dependency":     "An import is unlisted when its module path does not appear in any\ngo.mod require of the project.",
-	"unresolved-import":       "An import is unresolved when go list cannot find it. Generate it,\nvendor it, or add it to ignoreUnresolvedImports.",
-	"circular-dependency":     "A package cycle forms when A imports B and B imports A (possibly\nthrough more packages). Go itself rejects import cycles between\npackages in one module; cycles across workspaces still block\nindependent builds.",
-	"boundary-violation":      "A boundary violation crosses an architecture zone rule you defined\nin boundaries.",
-	"deep-import":             "A deep import bypasses a top-level package root to import a nested\nsubpackage directly.",
-	"complexity-finding":      "A function exceeds the cyclomatic or cognitive ceiling. Split the\ndecision logic into named helpers.",
-	"stale-suppression":       "A goose-ignore comment no longer matches any finding. Delete it.",
-	"write-only-field":        "A struct field is initialized or assigned but never read anywhere in\nthe project.",
-	"write-only-variable":     "A package-level variable is assigned to but never read.",
-	"can-be-unexported":       "An exported symbol is only referenced within its own declaring\npackage and can be unexported to shrink the package API.",
-	"unused-interface-method": "An explicit method on a live interface has zero call sites across\nthe project.",
-	"unused-parameter":        "A function or method parameter is never read inside its body.",
-	"unused-receiver":         "A named method receiver is never referenced inside the method body.",
-	"struct-padding":          "A struct wastes memory on alignment padding; reordering its fields\nby alignment shrinks its 64-bit size.",
-	"nil-error-interface":     "A typed nil pointer is returned as an error interface, producing a\nnon-nil error interface value (err != nil is true).",
-	"context-leak":            "context.WithCancel, WithTimeout, or WithDeadline is called without\ncalling the returned CancelFunc on all paths.",
-	"defer-in-loop":           "A defer statement inside a for/range loop delays resource cleanup\nuntil the enclosing function returns.",
-	"unclosed-body":           "An *http.Response.Body or *sql.Rows result is never closed.",
-	"copylocks":               "A sync primitive (Mutex, RWMutex, WaitGroup, Once, Cond, Map, Pool)\nis copied by value.",
-	"security-sink":           "A dynamically constructed command, SQL query, or insecure TLS\nconfiguration reaches a dangerous execution sink.",
-	"secret-in-code":          "A hardcoded private key, API token, or secret credential literal\nappears in source code.",
-	"feature-flag":            "A feature flag check via SDK call or environment variable prefix was\ndetected.",
-	"stale-feature-flag":      "A feature flag check matches a stale feature flag configuration.",
-	"diverged-clone-sibling":  "One instance of a duplicated code block was modified in the diff\nwhile its clone sibling was left untouched.",
-	"added-suppression":       "A new goose-ignore suppression comment was introduced in the diff.",
-	"weakened-tests":          "A test file added a Skip call or removed test assertions in the diff.",
-	"test-only-branch":        "Production code introduced a runtime branch conditioned on running under go test.",
-	"added-dependency":        "A new direct module dependency was added to go.mod in the diff.",
+	"unused-file":               "A file is unused when no entry point can reach its package by\nimport. Entry points are main packages and --root config entries.",
+	"unused-export":             "An export is unused when no other package references it. Entry\npackages keep their exports by default, because a host or a plugin\nreads them by path.",
+	"unused-unexported":         "An unexported symbol is unused when nothing in its own package\nreads it. Interface implementations and used interfaces keep their\nmethods.",
+	"unused-field":              "A struct field is unused when code never reads or writes it, and no\nreflect-based marshal reaches this type through a struct tag.",
+	"unused-method":             "A method is unused when nothing calls it and no used interface or\nimplementor keeps it alive.",
+	"unused-dependency":         "A dependency is unused when no file imports it. Test-only imports\ncount as used in non-production runs.",
+	"unlisted-dependency":       "An import is unlisted when its module path does not appear in any\ngo.mod require of the project.",
+	"unresolved-import":         "An import is unresolved when go list cannot find it. Generate it,\nvendor it, or add it to ignoreUnresolvedImports.",
+	"circular-dependency":       "A package cycle forms when A imports B and B imports A (possibly\nthrough more packages). Go itself rejects import cycles between\npackages in one module; cycles across workspaces still block\nindependent builds.",
+	"boundary-violation":        "A boundary violation crosses an architecture zone rule you defined\nin boundaries.",
+	"deep-import":               "A deep import bypasses a top-level package root to import a nested\nsubpackage directly.",
+	"complexity-finding":        "A function exceeds the cyclomatic or cognitive ceiling. Split the\ndecision logic into named helpers.",
+	"stale-suppression":         "A goose-ignore comment no longer matches any finding. Delete it.",
+	"write-only-field":          "A struct field is initialized or assigned but never read anywhere in\nthe project.",
+	"write-only-variable":       "A package-level variable is assigned to but never read.",
+	"can-be-unexported":         "An exported symbol is only referenced within its own declaring\npackage and can be unexported to shrink the package API.",
+	"unused-interface-method":   "An explicit method on a live interface has zero call sites across\nthe project.",
+	"unused-parameter":          "A function or method parameter is never read inside its body.",
+	"unused-receiver":           "A named method receiver is never referenced inside the method body.",
+	"struct-padding":            "A struct wastes memory on alignment padding; reordering its fields\nby alignment shrinks its 64-bit size.",
+	"nil-error-interface":       "A typed nil pointer is returned as an error interface, producing a\nnon-nil error interface value (err != nil is true).",
+	"context-leak":              "context.WithCancel, WithTimeout, or WithDeadline is called without\ncalling the returned CancelFunc on all paths.",
+	"defer-in-loop":             "A defer statement inside a for/range loop delays resource cleanup\nuntil the enclosing function returns.",
+	"unclosed-body":             "An *http.Response.Body or *sql.Rows result is never closed.",
+	"copylocks":                 "A sync primitive (Mutex, RWMutex, WaitGroup, Once, Cond, Map, Pool)\nis copied by value.",
+	"security-sink":             "A dynamically constructed command, SQL query, or insecure TLS\nconfiguration reaches a dangerous execution sink.",
+	"secret-in-code":            "A hardcoded private key, API token, or secret credential literal\nappears in source code.",
+	"feature-flag":              "A feature flag check via SDK call or environment variable prefix was\ndetected.",
+	"stale-feature-flag":        "A feature flag check matches a stale feature flag configuration.",
+	"diverged-clone-sibling":    "One instance of a duplicated code block was modified in the diff\nwhile its clone sibling was left untouched.",
+	"added-suppression":         "A new goose-ignore suppression comment was introduced in the diff.",
+	"weakened-tests":            "A test file added a Skip call or removed test assertions in the diff.",
+	"test-only-branch":          "Production code introduced a runtime branch conditioned on running under go test.",
+	"added-dependency":          "A new direct module dependency was added to go.mod in the diff.",
+	"linear-search-in-loop":     "A slice is linearly scanned inside an outer loop (O(N*M)). Pre-index the\nslice into a map[T]struct{} or map[K]V outside the loop.",
+	"slice-prepend-in-loop":     "Prepending to a slice inside a loop copies all elements each iteration\n(O(N^2)). Append normally and call slices.Reverse after the loop.",
+	"slice-queue-shift":         "Popping from the front of a slice in a loop either shifts O(N) elements\neach iteration or leaks the backing array when combined with append.\nUse a ring buffer or head-index cursor.",
+	"sort-in-loop":              "Sorting an outer slice inside a loop runs in O(N^2 log N). Sort once\nafter the loop or maintain a container/heap.",
+	"sort-for-extremum":         "Sorting a slice only to read [0] or [len-1] costs O(N log N) instead of\nO(N) via slices.Min / slices.Max.",
+	"string-concat-in-loop":     "Concatenating a string with += inside a loop reallocates and copies the\nwhole string each iteration (O(N^2)). Use strings.Builder.",
+	"compile-in-loop":           "Compiling a regexp or template inside a loop repeats compilation on every\niteration. Hoist it to a package var or before the loop.",
+	"unpreallocated-collection": "A slice or map populated unconditionally over a known-size range lacks\ninitial capacity. Use make([]T, 0, len(src)) or make(map[K]V, len(src)).",
+	"bytes-string-conv-in-loop": "Converting []byte to string (or vice versa) to call strings.*/bytes.*\ninside a loop allocates every iteration. Call the matching bytes/strings API.",
+	"bad-sync-pool":             "Passing a non-pointer to sync.Pool.Put allocates on every Put (interface\nboxing), or pooling a growable buffer without checking Cap() leaks memory.",
+	"range-val-copy":            "Ranging by value over elements >= 128 bytes copies the full struct on\nevery iteration. Iterate by index instead.",
+	"rwmutex-never-rlocked":     "A sync.RWMutex is exclusively locked but RLock is never called anywhere\nin the project. Replace with sync.Mutex.",
+	"lock-held-across-io":       "Blocking network, database, command, or Sleep calls are executed while a\nmutex lock is held, serializing concurrent goroutines.",
+	"unbounded-goroutine-loop":  "Spawning a goroutine per item in a range loop without a semaphore or\nerrgroup.SetLimit risks unbounded memory and FD exhaustion.",
+	"reflect-equal-comparable":  "reflect.DeepEqual on comparable types (or slices/maps of comparable\nelements) can be replaced with ==, slices.Equal, or maps.Equal.",
+	"exponential-recursion":     "A function makes 2+ unmemoized recursive self-calls in one expression\n(potential O(2^N)). Add memoization or dynamic programming.",
+	"json-roundtrip-clone":      "Marshaling and immediately unmarshaling JSON on the same type to clone a\nvalue is slow and allocation-heavy. Write a direct copy helper.",
+	"map-bool-set":              "A local map[K]bool set that only ever assigns true can use map[K]struct{}\nto eliminate per-entry value-byte storage overhead.",
 }
 
 func runExplain(ctx context.Context, f *Flags) int {

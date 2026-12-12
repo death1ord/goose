@@ -5,6 +5,7 @@ package graph
 
 import (
 	"sort"
+	"strings"
 
 	"goose/internal/config"
 	"goose/internal/facts"
@@ -171,11 +172,7 @@ func (g *Graph) Cycles() [][]string {
 func cycleKey(cycle []string) string {
 	c := append([]string{}, cycle...)
 	sort.Strings(c)
-	key := ""
-	for _, x := range c {
-		key += x + "\x1f"
-	}
-	return key
+	return strings.Join(c, "\x1f") + "\x1f"
 }
 
 func sortCycles(all [][]string) {

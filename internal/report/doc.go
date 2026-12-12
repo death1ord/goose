@@ -277,131 +277,98 @@ func (d *Doc) failingAny() bool {
 	return d.HasErrorSeverity()
 }
 
+var sectionTitles = map[string]string{
+	"unused-file":                "Unused files",
+	"unused-export":              "Unused exports",
+	"unused-unexported":          "Unused unexported symbols",
+	"unused-type":                "Unused types",
+	"unused-field":               "Unused struct fields",
+	"unused-method":              "Unused methods",
+	"unused-constant":            "Unused constants",
+	"unused-variable":            "Unused variables",
+	"unused-dependency":          "Unused dependencies",
+	"unused-test-dependency":     "Unused test dependencies",
+	"unlisted-dependency":        "Unlisted dependencies",
+	"unresolved-import":          "Unresolved imports",
+	"duplicate-export":           "Duplicate exports",
+	"circular-dependency":        "Circular dependencies",
+	"package-cycle":              "Package cycles",
+	"boundary-violation":         "Boundary violations",
+	"policy-violation":           "Policy violations",
+	"stale-suppression":          "Stale suppressions",
+	"complexity-finding":         "High complexity functions",
+	"large-function":             "Large functions",
+	"large-file":                 "Large files",
+	"clone-group":                "Duplicates",
+	"coverage-gap":               "Coverage gaps",
+	"feature-flag":               "Feature flags",
+	"stale-feature-flag":         "Stale feature flags",
+	"security-candidate":         "Security candidates",
+	"secret-in-code":             "Secrets in code",
+	"write-only-field":           "Write-only struct fields",
+	"write-only-variable":        "Write-only variables",
+	"can-be-unexported":          "Over-exported symbols",
+	"unused-interface-method":    "Unused interface methods",
+	"unused-parameter":           "Unused parameters",
+	"unused-receiver":            "Unused method receivers",
+	"struct-padding":             "Suboptimal struct padding",
+	"nil-error-interface":        "Typed-nil interface returns",
+	"context-leak":               "Context cancellation leaks",
+	"defer-in-loop":              "Defer statements inside loops",
+	"unclosed-body":              "Unclosed resources",
+	"copylocks":                  "Locks passed by value",
+	"linear-search-in-loop":      "Linear slice searches inside loops",
+	"slice-prepend-in-loop":      "Quadratic slice prepends inside loops",
+	"slice-queue-shift":          "Inefficient slice queue shifts",
+	"sort-in-loop":               "Sorting inside loops",
+	"sort-for-extremum":          "Sorting only for min/max extremum",
+	"string-concat-in-loop":      "String concatenation inside loops",
+	"compile-in-loop":            "Repeated compilation inside loops",
+	"unpreallocated-collection":  "Unpreallocated slices/maps",
+	"bytes-string-conv-in-loop":  "Repeated byte/string conversions in loops",
+	"bad-sync-pool":              "Incorrect sync.Pool usage",
+	"range-val-copy":             "Large value copies in range loops",
+	"rwmutex-never-rlocked":      "RWMutex never read-locked",
+	"lock-held-across-io":        "Mutex locks held across blocking I/O",
+	"unbounded-goroutine-loop":   "Unbounded goroutines spawned in loops",
+	"reflect-equal-comparable":   "reflect.DeepEqual on comparable types",
+	"exponential-recursion":      "Unmemoized exponential recursion",
+	"json-roundtrip-clone":       "JSON roundtrip deep clones",
+	"map-bool-set":               "map[K]bool sets replaceable with map[K]struct{}",
+	"deep-import":                "Deep imports",
+	"diverged-clone-sibling":     "Diverged clone siblings",
+	"missing-suppression-reason": "Suppressions without a reason",
+}
+
 // SectionTitle maps a finding kind to its human section title.
 func SectionTitle(kind string) string {
-	switch kind {
-	case "unused-file":
-		return "Unused files"
-	case "unused-export":
-		return "Unused exports"
-	case "unused-unexported":
-		return "Unused unexported symbols"
-	case "unused-type":
-		return "Unused types"
-	case "unused-field":
-		return "Unused struct fields"
-	case "unused-method":
-		return "Unused methods"
-	case "unused-constant":
-		return "Unused constants"
-	case "unused-variable":
-		return "Unused variables"
-	case "unused-dependency":
-		return "Unused dependencies"
-	case "unused-test-dependency":
-		return "Unused test dependencies"
-	case "unlisted-dependency":
-		return "Unlisted dependencies"
-	case "unresolved-import":
-		return "Unresolved imports"
-	case "duplicate-export":
-		return "Duplicate exports"
-	case "circular-dependency":
-		return "Circular dependencies"
-	case "package-cycle":
-		return "Package cycles"
-	case "boundary-violation":
-		return "Boundary violations"
-	case "policy-violation":
-		return "Policy violations"
-	case "stale-suppression":
-		return "Stale suppressions"
-	case "complexity-finding":
-		return "High complexity functions"
-	case "large-function":
-		return "Large functions"
-	case "large-file":
-		return "Large files"
-	case "clone-group":
-		return "Duplicates"
-	case "coverage-gap":
-		return "Coverage gaps"
-	case "feature-flag":
-		return "Feature flags"
-	case "stale-feature-flag":
-		return "Stale feature flags"
-	case "security-candidate":
-		return "Security candidates"
-	case "secret-in-code":
-		return "Secrets in code"
-	case "write-only-field":
-		return "Write-only struct fields"
-	case "write-only-variable":
-		return "Write-only variables"
-	case "can-be-unexported":
-		return "Over-exported symbols"
-	case "unused-interface-method":
-		return "Unused interface methods"
-	case "unused-parameter":
-		return "Unused parameters"
-	case "unused-receiver":
-		return "Unused method receivers"
-	case "struct-padding":
-		return "Suboptimal struct padding"
-	case "nil-error-interface":
-		return "Typed-nil interface returns"
-	case "context-leak":
-		return "Context cancellation leaks"
-	case "defer-in-loop":
-		return "Defer statements inside loops"
-	case "unclosed-body":
-		return "Unclosed resources"
-	case "copylocks":
-		return "Locks passed by value"
-	case "deep-import":
-		return "Deep imports"
-	case "diverged-clone-sibling":
-		return "Diverged clone siblings"
-	case "missing-suppression-reason":
-		return "Suppressions without a reason"
+	if t, ok := sectionTitles[kind]; ok {
+		return t
 	}
 	title := strings.ReplaceAll(kind, "-", " ")
 	return strings.ToUpper(title[:1]) + title[1:]
 }
 
+var sectionDescriptions = map[string]string{
+	"unused-file":         "Packages not reachable from any entry point",
+	"unused-export":       "Exported symbols with no reference from another package",
+	"unused-unexported":   "Unexported symbols with no reference inside their package",
+	"unused-type":         "Declared types nothing references",
+	"unused-field":        "Struct fields never read or written",
+	"unused-method":       "Methods never called and not implied by a used interface",
+	"unused-dependency":   "Modules required in go.mod but never imported",
+	"unlisted-dependency": "Imports that no go.mod require declares",
+	"unresolved-import":   "Import paths that go list cannot resolve",
+	"circular-dependency": "Imports that form a cycle between files",
+	"package-cycle":       "Packages that import each other in a loop",
+	"boundary-violation":  "Imports that cross defined architecture zone boundaries",
+	"complexity-finding":  "Functions exceeding cyclomatic, cognitive, or CRAP thresholds",
+	"coverage-gap":        "Runtime files and exports that no test reaches",
+}
+
 // SectionDescription is the Description: line in human output with --explain.
 func SectionDescription(kind string) string {
-	switch kind {
-	case "unused-file":
-		return "Packages not reachable from any entry point"
-	case "unused-export":
-		return "Exported symbols with no reference from another package"
-	case "unused-unexported":
-		return "Unexported symbols with no reference inside their package"
-	case "unused-type":
-		return "Declared types nothing references"
-	case "unused-field":
-		return "Struct fields never read or written"
-	case "unused-method":
-		return "Methods never called and not implied by a used interface"
-	case "unused-dependency":
-		return "Modules required in go.mod but never imported"
-	case "unlisted-dependency":
-		return "Imports that no go.mod require declares"
-	case "unresolved-import":
-		return "Import paths that go list cannot resolve"
-	case "circular-dependency":
-		return "Imports that form a cycle between files"
-	case "package-cycle":
-		return "Packages that import each other in a loop"
-	case "boundary-violation":
-		return "Imports that cross defined architecture zone boundaries"
-	case "complexity-finding":
-		return "Functions exceeding cyclomatic, cognitive, or CRAP thresholds"
-	case "coverage-gap":
-		return "Runtime files and exports that no test reaches"
-	}
-	return ""
+	return sectionDescriptions[kind]
 }
 
 // SuppressHint names the inline suppression comment for a finding kind.

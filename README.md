@@ -14,6 +14,8 @@ exact CRAP numbers).
 ## Install
 
 ```sh
+go install ./cmd/goose
+# or build locally:
 go build -o goose ./cmd/goose
 ```
 
@@ -21,7 +23,8 @@ go build -o goose ./cmd/goose
 
 ```sh
 goose                      # runs all 4 engines: dead-code + architecture + health + dupes
-goose dead-code            # unused files, symbols, fields, methods, deps
+goose dead-code            # unused files, symbols, fields, methods, deps, Go & perf checks
+goose dead-code --pprof cpu.prof --mem-profile mem.prof  # weight findings by pprof hot paths
 goose health --score       # complexity, hotspots, file scores, 0-100 score
 goose dupes                # duplicated code blocks (clone groups)
 goose architecture         # import cycles, boundary zones, policy packs
@@ -35,7 +38,7 @@ goose mcp                  # start MCP server over stdio for AI agents
 
 | Command | What it reports |
 |---------|-----------------|
-| `dead-code`, `check` | Unused files, exports, unexported symbols, types, fields, methods, constants, variables, dependencies, unresolved imports, duplicate exports, stale suppressions. `--trace <file:Symbol>` explains one symbol's liveness. |
+| `dead-code`, `check` | Unused files, exports, unexported symbols, types, fields, methods, constants, variables, dependencies, unresolved imports, duplicate exports, stale suppressions, Go correctness/concurrency/leak checks, and 18 algorithmic & data-structure optimization rules. `--trace <file:Symbol>` explains one symbol's liveness. |
 | `health` | Function complexity (cyclomatic, cognitive, CRAP), large functions/files, file health scores, git-churn hotspots, ranked refactoring targets, and the project health score. `--coverage profile.out` switches CRAP from static-estimated to exact. |
 | `dupes` | Token-level clone detection with stable fingerprints and clone families. Thresholds: `--min-tokens`, `--min-lines`, `--threshold <pct>`. |
 | `architecture` | Import cycles (`--cycles`), boundary zone violations from presets or configured zones (`--boundaries`), and rule-pack policy violations (`--policy`). No selector reports all three. |
@@ -125,10 +128,29 @@ findings for code outside the test dependency closure, plus file-coverage
 stats. Grouped runs store per-bucket vital signs; each `groups[]` entry
 then carries its own `trend`.
 
+## Algorithmic & Data-Structure Optimization Checks
+
+`goose dead-code` (and bare `goose`) runs 18 AST + `go/types` performance & data-structure rules (automatically skipping `_test.go` files):
+
+- **Default-on (`warn`)**: `linear-search-in-loop`, `slice-prepend-in-loop`, `slice-queue-shift`, `sort-in-loop`, `string-concat-in-loop`, `compile-in-loop`, `bad-sync-pool`, `lock-held-across-io`, `exponential-recursion`, `json-roundtrip-clone`, `rwmutex-never-rlocked`.
+- **Opt-in (`off` by default; enable in `.gooserc.json`)**: `sort-for-extremum`, `unpreallocated-collection`, `bytes-string-conv-in-loop`, `range-val-copy`, `reflect-equal-comparable`, `unbounded-goroutine-loop`, `map-bool-set`.
+
+## Profile-Guided Hot-Path Weighting (`--pprof`)
+
+Feed one or more Go pprof profiles (`--pprof`, `--cpu-profile`, `--mem-profile`, repeatable, or the `pprof` argument in MCP `goose_check_all` / `goose_dead_code`) to prioritize findings by measured runtime CPU or heap cost:
+
+```sh
+go test -cpuprofile=cpu.prof -memprofile=mem.prof -bench=. ./...
+goose --pprof cpu.prof --mem-profile mem.prof --format json
+```
+
+`goose` parses `.pb.gz` profiles directly with zero external dependencies, annotates matching findings with `pprof_flat_pct`, `pprof_cum_pct`, and `hot_path: true`, and automatically escalates `warn` findings on >= 1% cumulative hot paths to `error`.
+
 ## Flags
 
 Global: `--format` (+ `review-github`/`review-gitlab` envelope formats),
 `--pretty`, `--quiet`, `--ci`, `--fail-on-issues`, `--only`/`--skip`,
+`--pprof`/`--cpu-profile`/`--mem-profile`,
 `--baseline`/`--save-baseline`, `--fail-on-stale-baseline`,
 `--fail-on-baseline-growth`, `--baseline-base`, `--changed-since`,
 `--diff-file`/`--diff-stdin`, `--since` (churn window: `90d`, `6m`, `1y`,

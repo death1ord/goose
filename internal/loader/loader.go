@@ -342,6 +342,36 @@ func LoadSyntax(_ context.Context, opts Options) (*Loaded, error) {
 	if err != nil {
 		return nil, err
 	}
+	bctx := syntaxBuildContext(opts)
+	out := &Loaded{
+		Fset:   token.NewFileSet(),
+		Module: mod,
+		Files:  map[string]*FileEntry{},
+		Tests:  opts.Tests,
+	}
+	wsMods, walkRoots := collectSyntaxWalkRoots(absDir, mod)
+	pkgByDir := map[string]*packages.Package{}
+	for _, walkRoot := range walkRoots {
+		werr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
+			return visitSyntaxEntry(walkRoot, path, d, walkErr, absDir, mod, wsMods, opts, &bctx, pkgByDir, out)
+		})
+		if werr != nil && err == nil {
+			err = werr
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(out.Files) == 0 {
+		if len(out.TypeErrors) > 0 {
+			return out, fmt.Errorf("no Go files could be parsed: %s", out.TypeErrors[0])
+		}
+		return out, fmt.Errorf("no Go packages found under %s", opts.Dir)
+	}
+	return out, nil
+}
+
+func syntaxBuildContext(opts Options) build.Context {
 	bctx := build.Default
 	if v := os.Getenv("GOOS"); v != "" {
 		bctx.GOOS = v
@@ -358,138 +388,127 @@ func LoadSyntax(_ context.Context, opts Options) (*Loaded, error) {
 	if len(opts.BuildTags) > 0 {
 		bctx.BuildTags = append(append([]string{}, bctx.BuildTags...), opts.BuildTags...)
 	}
-	out := &Loaded{
-		Fset:   token.NewFileSet(),
-		Module: mod,
-		Files:  map[string]*FileEntry{},
-		Tests:  opts.Tests,
-	}
+	return bctx
+}
+
+func collectSyntaxWalkRoots(absDir string, mod Module) (map[string]Module, []string) {
 	wsMods := map[string]Module{}
 	walkRoots := []string{absDir}
 	seenRoot := map[string]bool{absDir: true}
-	if realAbs, rerr := filepath.EvalSymlinks(absDir); rerr == nil && realAbs != "" {
+	realAbs, _ := filepath.EvalSymlinks(absDir)
+	if realAbs != "" {
 		seenRoot[realAbs] = true
 	}
 	for _, ws := range mod.Workspaces {
-		if wm, werr := FindModule(ws); werr == nil && wm.Dir != "" {
-			wsMods[wm.Dir] = wm
-			realDir := wm.Dir
-			if r, rerr := filepath.EvalSymlinks(wm.Dir); rerr == nil && r != "" {
-				realDir = r
-				wsMods[realDir] = wm
-			}
-			underAbs := wm.Dir == absDir || strings.HasPrefix(wm.Dir, absDir+string(filepath.Separator))
-			if !underAbs {
-				if realAbs, rerr := filepath.EvalSymlinks(absDir); rerr == nil && realAbs != "" {
-					underAbs = realDir == realAbs || strings.HasPrefix(realDir, realAbs+string(filepath.Separator))
-				}
-			}
-			if !underAbs && !seenRoot[wm.Dir] && !seenRoot[realDir] {
-				seenRoot[wm.Dir] = true
-				seenRoot[realDir] = true
-				walkRoots = append(walkRoots, wm.Dir)
-			}
+		wm, werr := FindModule(ws)
+		if werr != nil || wm.Dir == "" {
+			continue
+		}
+		wsMods[wm.Dir] = wm
+		realDir := wm.Dir
+		if r, rerr := filepath.EvalSymlinks(wm.Dir); rerr == nil && r != "" {
+			realDir = r
+			wsMods[realDir] = wm
+		}
+		underAbs := wm.Dir == absDir || strings.HasPrefix(wm.Dir, absDir+string(filepath.Separator)) ||
+			(realAbs != "" && (realDir == realAbs || strings.HasPrefix(realDir, realAbs+string(filepath.Separator))))
+		if !underAbs && !seenRoot[wm.Dir] && !seenRoot[realDir] {
+			seenRoot[wm.Dir] = true
+			seenRoot[realDir] = true
+			walkRoots = append(walkRoots, wm.Dir)
 		}
 	}
-	pkgByDir := map[string]*packages.Package{}
-	for _, walkRoot := range walkRoots {
-		werr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if path == walkRoot {
-					return nil
-				}
-				name := d.Name()
-				if name == "vendor" || name == "testdata" || name == "node_modules" ||
-					strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-					return filepath.SkipDir
-				}
-				// Nested go.mod that is not part of go.work is a separate module.
-				if _, ok := wsMods[path]; !ok {
-					if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
-						return filepath.SkipDir
-					}
-				}
-				return nil
-			}
-			if d.Type()&fs.ModeSymlink != 0 {
-				if st, serr := os.Stat(path); serr != nil || st.IsDir() {
-					return nil
-				}
-			}
-			name := d.Name()
-			if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-				return nil
-			}
-			inTest := strings.HasSuffix(name, "_test.go")
-			if inTest && !opts.Tests {
-				return nil
-			}
-			dir := filepath.Dir(path)
-			if match, matchErr := bctx.MatchFile(dir, name); matchErr == nil && !match {
-				return nil
-			}
-			var skipped bool
-			if opts.MaxFileSizeMB > 0 {
-				if info, infoErr := d.Info(); infoErr == nil && info.Size() > int64(opts.MaxFileSizeMB*1024*1024) {
-					skipped = true
-					out.SkippedFiles = append(out.SkippedFiles, SkippedFile{Path: path, Bytes: info.Size()})
-				}
-			}
-			data, readErr := os.ReadFile(path)
-			if readErr != nil {
-				return nil
-			}
-			syntax, parseErr := parser.ParseFile(out.Fset, path, data, parser.ParseComments)
-			if parseErr != nil {
-				out.TypeErrors = append(out.TypeErrors, parseErr.Error())
-			}
-			if syntax == nil || syntax.Name == nil || syntax.Name.Name == "" {
-				return nil
-			}
-			p, ok := pkgByDir[dir]
-			if !ok {
-				pkgPath := resolveSyntaxPkgPath(dir, absDir, mod, wsMods)
-				p = &packages.Package{
-					ID:      pkgPath,
-					PkgPath: pkgPath,
-					Name:    syntax.Name.Name,
-					Fset:    out.Fset,
-				}
-				pkgByDir[dir] = p
-				out.Pkgs = append(out.Pkgs, p)
-			} else if !inTest && strings.HasSuffix(p.Name, "_test") {
-				p.Name = syntax.Name.Name
-			}
-			p.GoFiles = append(p.GoFiles, path)
-			p.CompiledGoFiles = append(p.CompiledGoFiles, path)
-			p.Syntax = append(p.Syntax, syntax)
-			out.Files[path] = &FileEntry{
-				Path:    path,
-				Pkg:     p,
-				Syntax:  syntax,
-				Src:     data,
-				InTest:  inTest,
-				Skipped: skipped,
-			}
+	return wsMods, walkRoots
+}
+
+func visitSyntaxEntry(walkRoot, path string, d fs.DirEntry, walkErr error, absDir string, mod Module, wsMods map[string]Module, opts Options, bctx *build.Context, pkgByDir map[string]*packages.Package, out *Loaded) error {
+	if walkErr != nil {
+		return nil
+	}
+	if d.IsDir() {
+		return checkSyntaxDir(walkRoot, path, d.Name(), wsMods)
+	}
+	if d.Type()&fs.ModeSymlink != 0 {
+		if st, serr := os.Stat(path); serr != nil || st.IsDir() {
 			return nil
-		})
-		if werr != nil && err == nil {
-			err = werr
 		}
 	}
-	if err != nil {
-		return nil, err
+	name := d.Name()
+	if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return nil
 	}
-	if len(out.Files) == 0 {
-		if len(out.TypeErrors) > 0 {
-			return out, fmt.Errorf("no Go files could be parsed: %s", out.TypeErrors[0])
+	inTest := strings.HasSuffix(name, "_test.go")
+	if inTest && !opts.Tests {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if match, matchErr := bctx.MatchFile(dir, name); matchErr == nil && !match {
+		return nil
+	}
+	parseAndRegisterSyntaxFile(path, dir, inTest, d, absDir, mod, wsMods, opts, pkgByDir, out)
+	return nil
+}
+
+func checkSyntaxDir(walkRoot, path, name string, wsMods map[string]Module) error {
+	if path == walkRoot {
+		return nil
+	}
+	if name == "vendor" || name == "testdata" || name == "node_modules" ||
+		strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return filepath.SkipDir
+	}
+	if _, ok := wsMods[path]; !ok {
+		if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
+			return filepath.SkipDir
 		}
-		return out, fmt.Errorf("no Go packages found under %s", opts.Dir)
 	}
-	return out, nil
+	return nil
+}
+
+func parseAndRegisterSyntaxFile(path, dir string, inTest bool, d fs.DirEntry, absDir string, mod Module, wsMods map[string]Module, opts Options, pkgByDir map[string]*packages.Package, out *Loaded) {
+	var skipped bool
+	if opts.MaxFileSizeMB > 0 {
+		if info, infoErr := d.Info(); infoErr == nil && info.Size() > int64(opts.MaxFileSizeMB*1024*1024) {
+			skipped = true
+			out.SkippedFiles = append(out.SkippedFiles, SkippedFile{Path: path, Bytes: info.Size()})
+		}
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return
+	}
+	syntax, parseErr := parser.ParseFile(out.Fset, path, data, parser.ParseComments)
+	if parseErr != nil {
+		out.TypeErrors = append(out.TypeErrors, parseErr.Error())
+	}
+	if syntax == nil || syntax.Name == nil || syntax.Name.Name == "" {
+		return
+	}
+	p, ok := pkgByDir[dir]
+	if !ok {
+		pkgPath := resolveSyntaxPkgPath(dir, absDir, mod, wsMods)
+		p = &packages.Package{
+			ID:      pkgPath,
+			PkgPath: pkgPath,
+			Name:    syntax.Name.Name,
+			Fset:    out.Fset,
+		}
+		pkgByDir[dir] = p
+		out.Pkgs = append(out.Pkgs, p)
+	} else if !inTest && strings.HasSuffix(p.Name, "_test") {
+		p.Name = syntax.Name.Name
+	}
+	p.GoFiles = append(p.GoFiles, path)
+	p.CompiledGoFiles = append(p.CompiledGoFiles, path)
+	p.Syntax = append(p.Syntax, syntax)
+	out.Files[path] = &FileEntry{
+		Path:    path,
+		Pkg:     p,
+		Syntax:  syntax,
+		Src:     data,
+		InTest:  inTest,
+		Skipped: skipped,
+	}
 }
 
 // parseGoFlagsBuildTags extracts build tags configured via GOFLAGS (-tags=... or -tags ...).

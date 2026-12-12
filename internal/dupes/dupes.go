@@ -537,62 +537,80 @@ func (idx *index) fingerprint(p0, length int) string {
 	return "dup:" + hex.EncodeToString(h.Sum(nil)[:4])
 }
 
-// suffixArray builds a suffix array by prefix doubling over a coordinate-
-// compressed token alphabet.
+// suffixArray builds a suffix array in O(N log N) by radix/counting-sort
+// prefix doubling over a coordinate-compressed token alphabet.
 func suffixArray(s []tok) []int {
 	n := len(s)
-	sa := make([]int, n)
-	for i := range sa {
-		sa[i] = i
+	if n == 0 {
+		return nil
 	}
-	// Compress token hashes to small integer ranks.
+	if n == 1 {
+		return []int{0}
+	}
+	// Compress token hashes to small integer ranks in [0, maxRank].
 	vals := make([]uint64, n)
+	order := make([]int, n)
 	for i := range s {
 		vals[i] = s[i].norm
-	}
-	order := make([]int, n)
-	for i := range order {
 		order[i] = i
 	}
 	sort.Slice(order, func(i, j int) bool { return vals[order[i]] < vals[order[j]] })
 	rank := make([]int, n)
-	r := -1
+	maxRank := -1
 	var prev uint64
 	for idx, oi := range order {
 		if idx == 0 || vals[oi] != prev {
-			r++
+			maxRank++
 			prev = vals[oi]
 		}
-		rank[oi] = r
+		rank[oi] = maxRank
 	}
+	sa := order
+	bySecond := make([]int, n)
 	tmp := make([]int, n)
-	for k := 1; ; k *= 2 {
-		by, rk := k, rank
-		sort.SliceStable(sa, func(i, j int) bool {
-			a, b := sa[i], sa[j]
-			if rk[a] != rk[b] {
-				return rk[a] < rk[b]
+	cnt := make([]int, n)
+
+	for k := 1; k < n && maxRank < n-1; k *= 2 {
+		// 1. Order suffixes by second key rank[pos+k] (-1 for pos >= n-k).
+		p := 0
+		for i := n - k; i < n; i++ {
+			bySecond[p] = i
+			p++
+		}
+		for i := 0; i < n; i++ {
+			if sa[i] >= k {
+				bySecond[p] = sa[i] - k
+				p++
 			}
-			ra, rb := -1, -1
-			if a+by < n {
-				ra = rk[a+by]
-			}
-			if b+by < n {
-				rb = rk[b+by]
-			}
-			return ra < rb
-		})
+		}
+		// 2. Stable counting sort by first key rank[pos].
+		classes := maxRank + 1
+		for i := 0; i < classes; i++ {
+			cnt[i] = 0
+		}
+		for i := 0; i < n; i++ {
+			cnt[rank[bySecond[i]]]++
+		}
+		for i := 1; i < classes; i++ {
+			cnt[i] += cnt[i-1]
+		}
+		for i := n - 1; i >= 0; i-- {
+			pos := bySecond[i]
+			rk := rank[pos]
+			cnt[rk]--
+			sa[cnt[rk]] = pos
+		}
+		// 3. Recompute equivalence-class ranks.
 		tmp[sa[0]] = 0
+		newClasses := 1
 		for i := 1; i < n; i++ {
-			tmp[sa[i]] = tmp[sa[i-1]]
-			if rankPair(rank, sa[i-1], sa[i], by, n) < 0 {
-				tmp[sa[i]]++
+			if rankPair(rank, sa[i-1], sa[i], k, n) < 0 {
+				newClasses++
 			}
+			tmp[sa[i]] = newClasses - 1
 		}
 		copy(rank, tmp)
-		if rank[sa[n-1]] == n-1 || k >= n {
-			break
-		}
+		maxRank = newClasses - 1
 	}
 	return sa
 }

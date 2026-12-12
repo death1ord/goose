@@ -1,12 +1,12 @@
 ---
 name: goose
-description: Analyze and remediate Go codebase issues using goose (dead code, Go correctness/concurrency/leak/security checks, architecture boundaries, complexity/CRAP health, and code duplication) via CLI or MCP.
+description: Analyze and remediate Go codebase issues using goose (dead code, Go correctness/concurrency/leak/security checks, algorithmic & data-structure optimization rules, pprof hot-path weighting, architecture boundaries, complexity/CRAP health, and code duplication) via CLI or MCP.
 ---
 
 # Goose — Go Codebase Intelligence & Remediation Skill
 
-Use `goose` whenever inspecting, auditing, cleaning up, or refactoring a Go repository. `goose` combines `go/packages` + `go/types` + AST static analysis across four engines:
-1. **`dead-code`**: Unused files, exports, unexported symbols, types, fields, methods, interface methods, params/receivers, `go.mod` dependencies, plus Go correctness, concurrency, resource-leak, struct-padding, feature-flag, and security checks.
+Use `goose` whenever inspecting, auditing, optimizing, cleaning up, or refactoring a Go repository. `goose` combines `go/packages` + `go/types` + AST static analysis across four engines:
+1. **`dead-code`**: Unused files, exports, unexported symbols, types, fields, methods, interface methods, params/receivers, `go.mod` dependencies, Go correctness/concurrency/leak/struct-padding/security checks, plus **18 algorithmic & data-structure optimization rules** (with optional pprof hot-path weighting).
 2. **`architecture`**: Import cycles, boundary zone violations, `deep-import`, and declarative rule-pack policy violations.
 3. **`health`**: Cyclomatic/cognitive complexity, CRAP scores, git-churn hotspots, coverage gaps (`untested-file`, `untested-export`), and 0–100 health score.
 4. **`dupes`**: Token-level code duplication (`clone-groups`) and `diverged-clone-sibling`.
@@ -28,8 +28,9 @@ Configure the MCP server in your agent settings:
 }
 ```
 Available MCP tools:
-- `goose_check_all` — Run all 4 engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass.
-- `goose_dead_code`, `goose_architecture`, `goose_health`, `goose_dupes`, `goose_audit` — Run individual engines.
+- `goose_check_all` — Run all 4 engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. Accepts optional `pprof` (comma-separated CPU/heap `.pb.gz` profiles) to weight findings by runtime hotness.
+- `goose_dead_code` — Run dead-code, Go correctness, and algorithmic/data-structure optimization checks (also accepts optional `pprof`).
+- `goose_architecture`, `goose_health`, `goose_dupes`, `goose_audit` — Run individual engines.
 - `goose_trace` — Trace symbol liveness (`path/to/file.go:Symbol`) before deleting.
 - `goose_fix` — Preview (`dry_run: true`) or apply (`dry_run: false`) safe auto-removals with `go build` rollback verification (requires clean git tree unless `force: true`).
 - `goose_explain` — Get detailed rule explanations and remediation steps.
@@ -38,6 +39,9 @@ Available MCP tools:
 ```bash
 # Default invocation runs all 4 engines (dead-code, architecture, health, dupes) in one pass
 goose --format json
+
+# Weight findings with CPU / heap pprof profiles (escalates >=1% cumulative hot-path warns to error)
+goose --pprof cpu.prof --mem-profile mem.prof --format json
 
 # Filter engines on bare invocation
 goose --skip dupes --format json
@@ -104,7 +108,31 @@ These findings require targeted code edits (opt-in rules can be enabled in `.goo
 | `duplicated-code` / `diverged-clone-sibling` | `warn`/`off` | Duplicated logic blocks or a clone sibling modified without updating its sibling. | Extract shared logic into a parameterized helper function. |
 | `weakened-tests` / `added-suppression` / `test-only-branch` / `added-dependency` | `warn`/`off` | Audit PR hygiene warnings: skipped/removed test assertions, newly added suppressions, `testing.Testing()` branches in prod code, or new direct `go.mod` requires. | Restore test coverage, fix instead of suppressing, remove test branches from prod code, or justify new dependencies. |
 
-### Step 5: Suppress Intentional Findings Cleanly
+### Step 5: Fix Algorithmic & Data-Structure Optimization Findings
+`goose` runs 18 AST + `go/types` optimization checks (11 high-signal rules default to `warn`, 7 micro-optimization rules default to `off` and can be enabled in `.gooserc.json`). When `--pprof` / `--cpu-profile` / `--mem-profile` (or MCP `pprof`) is supplied, findings carry `pprof_flat_pct`, `pprof_cum_pct`, and `hot_path: true`, and any `warn` on a >= 1% cumulative hot path is escalated to `error` — fix hot-path findings first!
+
+| Rule / Kind | Default | What is wrong | How to correct it |
+|---|---|---|---|
+| `linear-search-in-loop` | `warn` | `slices.Contains`/`Index`, `sort.Search`-like scan, or nested equality scan inside an outer loop (O(N*M)). | Pre-index the inner slice into a `map[K]struct{}` or `map[K]V` before the loop. |
+| `slice-prepend-in-loop` | `warn` | `s = append([]T{x}, s...)` or `slices.Insert(s, 0, x)` inside a loop (O(N^2) shifts). | `append` to the tail and call `slices.Reverse(s)` after the loop, or use a ring buffer / deque. |
+| `slice-queue-shift` | `warn` | Queue pop via `q = q[1:]` in a loop without zeroing evicted element (retains pointers/memory) or `copy(q, q[1:])` O(N) shift per pop. | Zero evicted slot (`var zero T; q[0] = zero; q = q[1:]`), use a head index + periodic compaction, or a circular ring buffer. |
+| `sort-in-loop` | `warn` | `sort.Slice`/`sort.Sort`/`slices.Sort` called on an outer-scope slice inside a loop (O(N^2 log N)). | Sort once after the loop, or maintain a `container/heap` priority queue if incremental top-K/min is needed. |
+| `string-concat-in-loop` | `warn` | `s += ...` string concatenation inside a loop (O(N^2) allocations). | Accumulate into a `strings.Builder` (with `Grow` if size is known) or `strings.Join`. |
+| `compile-in-loop` | `warn` | `regexp.Compile`/`MustCompile`/`MatchString` or `template.New`/`Parse` called inside a loop. | Hoist compiled `*regexp.Regexp` or `*template.Template` to package scope or before the loop. |
+| `bad-sync-pool` | `warn` | `pool.Put(val)` boxes a non-pointer value (allocating on every Put) or returns an uncapped `*bytes.Buffer` (retaining huge backing arrays). | Store pointers (`*T`) in `sync.Pool`, and reject buffers above a size cap (e.g. `if buf.Cap() <= 64<<10 { pool.Put(buf) }`). |
+| `lock-held-across-io` | `warn` | Blocking network/disk I/O or `time.Sleep` executed while holding a `sync.Mutex`/`RWMutex`. | Copy needed state under the lock, release `mu.Unlock()`, perform the I/O, then re-lock only to commit results. |
+| `exponential-recursion` | `warn` | Function makes 2+ recursive self-calls in one expression without memoization (O(2^N)). | Add a memoization map/slice or convert to bottom-up dynamic programming / iteration. |
+| `json-roundtrip-clone` | `warn` | Deep-cloning a value via `json.Marshal` + `json.Unmarshal` back into the same Go type. | Write an explicit `Clone()` method, use `slices.Clone`/`maps.Clone`, or copy fields directly. |
+| `rwmutex-never-rlocked` | `warn` | A `sync.RWMutex` is locked exclusively (`Lock`) with zero `RLock` calls anywhere in the package. | Replace with `sync.Mutex` (smaller, faster) or switch read-only paths to `RLock`/`RUnlock`. |
+| `sort-for-extremum` | `off` | Sorting a slice only to read `[0]` or `[len(s)-1]` (O(N log N) instead of O(N)). | Use `slices.Min`/`slices.Max`, `slices.MinFunc`/`MaxFunc`, or a single linear scan. |
+| `unpreallocated-collection` | `off` | Slice/map populated unconditionally in a known-length `range` loop without initial capacity. | Allocate with `make([]T, 0, len(src))` or `make(map[K]V, len(src))`. |
+| `bytes-string-conv-in-loop` | `off` | Repeated `strings.*(string(b))` or `bytes.*([]byte(s))` conversion inside a loop. | Use the matching `bytes.*` or `strings.*` function directly, or hoist the conversion outside the loop. |
+| `range-val-copy` | `off` | Ranging by value (`for _, v := range items`) copies >= 128 bytes per element on every iteration. | Iterate by index (`for i := range items { v := &items[i] ... }`). |
+| `reflect-equal-comparable` | `off` | `reflect.DeepEqual` used on comparable types, slices, or maps. | Use `==`, `slices.Equal`, or `maps.Equal`. |
+| `unbounded-goroutine-loop` | `off` | Spawning `go ...` inside a `range` loop without a semaphore, worker pool, or `errgroup.SetLimit`. | Bound concurrency with `errgroup.SetLimit(n)`, a buffered semaphore channel, or fixed workers. |
+| `map-bool-set` | `off` | Local `map[K]bool` set that only ever stores `true`. | Use `map[K]struct{}` to avoid storing a value byte per entry. |
+
+### Step 6: Suppress Intentional Findings Cleanly
 When a symbol or pattern is intentionally kept (e.g. plugin hook, external ABI, cgo callback), add a suppression comment with a rationale:
 ```go
 // goose-ignore-next-line unused-export -- called by external plugin loader
@@ -112,5 +140,5 @@ func RegisterPlugin() {}
 ```
 Do not leave unused suppressions behind (`goose` reports them as `stale-suppressions`).
 
-### Step 6: Verify Clean State
+### Step 7: Verify Clean State
 Re-run `goose` and `go test ./...` to confirm zero unintended issues and passing tests.

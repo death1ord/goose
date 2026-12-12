@@ -7,6 +7,7 @@ package facts
 import (
 	"go/ast"
 	"go/token"
+	"strings"
 )
 
 // Kind classifies a declared entity.
@@ -46,17 +47,7 @@ func (k Key) split() [4]string {
 }
 
 func splitKeyParts(s string) []string {
-	var out []string
-	cur := ""
-	for _, r := range s {
-		if r == '\x1f' {
-			out = append(out, cur)
-			cur = ""
-			continue
-		}
-		cur += string(r)
-	}
-	return append(out, cur)
+	return strings.Split(s, "\x1f")
 }
 
 // KindOf returns the entity kind of a key.

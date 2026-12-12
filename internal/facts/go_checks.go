@@ -129,10 +129,51 @@ func (b *builder) collectUnusedParamsAndRecv(e *loader.FileEntry, d *ast.FuncDec
 
 var stdSizes64 = &types.StdSizes{WordSize: 8, MaxAlign: 8}
 
+// hasConcreteSize reports whether t can safely be passed to types.Sizes.Sizeof
+// and Alignof without panicking (rejects generic type parameters, unions,
+// invalid types, and structs/arrays recursively containing them).
+func hasConcreteSize(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if seen[t] {
+		return true
+	}
+	switch u := t.(type) {
+	case *types.TypeParam, *types.Union, *types.Tuple:
+		return false
+	case *types.Basic:
+		return u.Kind() != types.Invalid
+	case *types.Named:
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		seen[t] = true
+		return hasConcreteSize(u.Underlying(), seen)
+	case *types.Array:
+		return hasConcreteSize(u.Elem(), seen)
+	case *types.Struct:
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		seen[t] = true
+		for i := 0; i < u.NumFields(); i++ {
+			if !hasConcreteSize(u.Field(i).Type(), seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		// Pointers, slices, maps, chans, funcs, interfaces always have fixed word sizes.
+		return true
+	}
+}
+
 // computeStructPadding calculates the actual 64-bit byte size of st and its
 // optimal byte size when fields are sorted by alignment descending.
 func computeStructPadding(st *types.Struct) (actual, optimal int64) {
-	if st == nil || st.NumFields() < 3 {
+	if st == nil || st.NumFields() < 3 || !hasConcreteSize(st, nil) {
 		return 0, 0
 	}
 	actual = stdSizes64.Sizeof(st)
@@ -626,115 +667,126 @@ func walkNilErrStmts(stmts []ast.Stmt, mayBeNil, addrTaken map[types.Object]bool
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
 		case *ast.DeclStmt:
-			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
-				for _, spec := range gd.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					for i, name := range vs.Names {
-						obj := info.Defs[name]
-						if obj == nil || addrTaken[obj] {
-							continue
-						}
-						if _, isPtr := types.Unalias(obj.Type()).(*types.Pointer); !isPtr {
-							continue
-						}
-						if len(vs.Values) == 0 || (i < len(vs.Values) && isNilExpr(vs.Values[i], info)) {
-							mayBeNil[obj] = true
-						} else {
-							delete(mayBeNil, obj)
-						}
-					}
-				}
-			}
+			applyNilErrDecl(s, mayBeNil, addrTaken, info)
 		case *ast.AssignStmt:
 			applyNilErrAssign(s, mayBeNil, addrTaken, info)
 		case *ast.ReturnStmt:
 			checkNilErrReturn(s, mayBeNil, resultTypes, fnName, ff, info, fset)
 			terminated = true
 		case *ast.IfStmt:
-			if s.Init != nil {
-				if as, ok := s.Init.(*ast.AssignStmt); ok {
-					applyNilErrAssign(as, mayBeNil, addrTaken, info)
-				}
-			}
-			bodyState := cloneObjSet(mayBeNil)
-			elseState := cloneObjSet(mayBeNil)
-			if cmpObj, cmpOp := nilCompareExpr(s.Cond, info); cmpObj != nil {
-				if cmpOp == token.NEQ {
-					delete(bodyState, cmpObj)
-				} else if cmpOp == token.EQL {
-					delete(elseState, cmpObj)
-				}
-			}
-			bodyTerm := walkNilErrStmts(s.Body.List, bodyState, addrTaken, resultTypes, fnName, ff, info, fset)
-			elseTerm := false
-			if s.Else != nil {
-				switch el := s.Else.(type) {
-				case *ast.BlockStmt:
-					elseTerm = walkNilErrStmts(el.List, elseState, addrTaken, resultTypes, fnName, ff, info, fset)
-				case *ast.IfStmt:
-					elseTerm = walkNilErrStmts([]ast.Stmt{el}, elseState, addrTaken, resultTypes, fnName, ff, info, fset)
-				}
-			}
-			if bodyTerm && elseTerm {
+			if handleNilErrIfStmt(s, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset) {
 				terminated = true
-			} else if bodyTerm {
-				// Only elseState (fallthrough after returning `if p == nil`) continues.
-				for k := range mayBeNil {
-					if !elseState[k] {
-						delete(mayBeNil, k)
-					}
-				}
-			} else if elseTerm {
-				for k := range mayBeNil {
-					if !bodyState[k] {
-						delete(mayBeNil, k)
-					}
-				}
-			} else if s.Else != nil {
-				for k := range mayBeNil {
-					if !bodyState[k] && !elseState[k] {
-						delete(mayBeNil, k)
-					}
-				}
 			}
 		case *ast.BlockStmt:
 			if walkNilErrStmts(s.List, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset) {
 				terminated = true
 			}
-		case *ast.ForStmt:
-			walkNilErrStmts(s.Body.List, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
-		case *ast.RangeStmt:
-			walkNilErrStmts(s.Body.List, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
-		case *ast.SwitchStmt:
-			if s.Body != nil {
-				for _, cc := range s.Body.List {
-					if cl, ok := cc.(*ast.CaseClause); ok {
-						walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
-					}
-				}
-			}
-		case *ast.TypeSwitchStmt:
-			if s.Body != nil {
-				for _, cc := range s.Body.List {
-					if cl, ok := cc.(*ast.CaseClause); ok {
-						walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
-					}
-				}
-			}
-		case *ast.SelectStmt:
-			if s.Body != nil {
-				for _, cc := range s.Body.List {
-					if cl, ok := cc.(*ast.CommClause); ok {
-						walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
-					}
-				}
-			}
+		default:
+			walkNilErrNestedBranches(stmt, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset)
 		}
 	}
 	return terminated
+}
+
+func applyNilErrDecl(s *ast.DeclStmt, mayBeNil, addrTaken map[types.Object]bool, info *types.Info) {
+	gd, ok := s.Decl.(*ast.GenDecl)
+	if !ok || gd.Tok != token.VAR {
+		return
+	}
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for i, name := range vs.Names {
+			obj := info.Defs[name]
+			if obj == nil || addrTaken[obj] {
+				continue
+			}
+			if _, isPtr := types.Unalias(obj.Type()).(*types.Pointer); !isPtr {
+				continue
+			}
+			if len(vs.Values) == 0 || (i < len(vs.Values) && isNilExpr(vs.Values[i], info)) {
+				mayBeNil[obj] = true
+			} else {
+				delete(mayBeNil, obj)
+			}
+		}
+	}
+}
+
+func handleNilErrIfStmt(s *ast.IfStmt, mayBeNil, addrTaken map[types.Object]bool, resultTypes []types.Type, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) bool {
+	if as, ok := s.Init.(*ast.AssignStmt); ok {
+		applyNilErrAssign(as, mayBeNil, addrTaken, info)
+	}
+	bodyState := cloneObjSet(mayBeNil)
+	elseState := cloneObjSet(mayBeNil)
+	if cmpObj, cmpOp := nilCompareExpr(s.Cond, info); cmpObj != nil {
+		if cmpOp == token.NEQ {
+			delete(bodyState, cmpObj)
+		} else if cmpOp == token.EQL {
+			delete(elseState, cmpObj)
+		}
+	}
+	bodyTerm := walkNilErrStmts(s.Body.List, bodyState, addrTaken, resultTypes, fnName, ff, info, fset)
+	elseTerm := walkNilErrElse(s.Else, elseState, addrTaken, resultTypes, fnName, ff, info, fset)
+	if bodyTerm && elseTerm {
+		return true
+	}
+	mergeNilErrBranchState(mayBeNil, bodyState, elseState, bodyTerm, elseTerm, s.Else != nil)
+	return false
+}
+
+func walkNilErrElse(el ast.Stmt, state, addrTaken map[types.Object]bool, resultTypes []types.Type, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) bool {
+	switch e := el.(type) {
+	case *ast.BlockStmt:
+		return walkNilErrStmts(e.List, state, addrTaken, resultTypes, fnName, ff, info, fset)
+	case *ast.IfStmt:
+		return walkNilErrStmts([]ast.Stmt{e}, state, addrTaken, resultTypes, fnName, ff, info, fset)
+	}
+	return false
+}
+
+func mergeNilErrBranchState(mayBeNil, bodyState, elseState map[types.Object]bool, bodyTerm, elseTerm, hasElse bool) {
+	for k := range mayBeNil {
+		switch {
+		case bodyTerm && !elseState[k]:
+			delete(mayBeNil, k)
+		case elseTerm && !bodyState[k]:
+			delete(mayBeNil, k)
+		case hasElse && !bodyState[k] && !elseState[k]:
+			delete(mayBeNil, k)
+		}
+	}
+}
+
+func walkNilErrNestedBranches(stmt ast.Stmt, mayBeNil, addrTaken map[types.Object]bool, resultTypes []types.Type, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	switch s := stmt.(type) {
+	case *ast.ForStmt:
+		walkNilErrStmts(s.Body.List, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+	case *ast.RangeStmt:
+		walkNilErrStmts(s.Body.List, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+	case *ast.SwitchStmt:
+		walkNilErrCaseBlock(s.Body, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset)
+	case *ast.TypeSwitchStmt:
+		walkNilErrCaseBlock(s.Body, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset)
+	case *ast.SelectStmt:
+		walkNilErrCaseBlock(s.Body, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset)
+	}
+}
+
+func walkNilErrCaseBlock(body *ast.BlockStmt, mayBeNil, addrTaken map[types.Object]bool, resultTypes []types.Type, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	if body == nil {
+		return
+	}
+	for _, cc := range body.List {
+		switch cl := cc.(type) {
+		case *ast.CaseClause:
+			walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+		case *ast.CommClause:
+			walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+		}
+	}
 }
 
 func applyNilErrAssign(s *ast.AssignStmt, mayBeNil, addrTaken map[types.Object]bool, info *types.Info) {

@@ -27,7 +27,7 @@ import (
 	"goose/internal/version"
 )
 
-const cacheSchemaVersion = "goose-facts-cache-v4"
+const cacheSchemaVersion = "goose-facts-cache-v5"
 
 var (
 	binFpOnce sync.Once
@@ -144,11 +144,22 @@ func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, err
 	if err != nil {
 		return "", err
 	}
-	// Resolve workspace and transitive local replace directories.
+	wsDirs, extraRoots := collectCacheRoots(mod)
+	files, vendorMeta, err := collectTrackedFiles(absDir, mod, wsDirs, extraRoots, tests)
+	if err != nil {
+		return "", err
+	}
+	gitFps, err := gitRepoFingerprints(collectGitDirs(absDir, mod, extraRoots))
+	if err != nil {
+		return "", err
+	}
+	return hashCacheDigest(absDir, tests, maxFileSizeMB, gitFps, vendorMeta, files)
+}
+
+func collectCacheRoots(mod loader.Module) (map[string]bool, []string) {
 	wsDirs := map[string]bool{}
-	seenRealDirs := map[string]bool{}
-	var extraRoots []string
-	var queue []string
+	seenReal := map[string]bool{}
+	var extraRoots, queue []string
 	enqueue := func(p string) {
 		if p == "" {
 			return
@@ -159,17 +170,14 @@ func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, err
 		rp := canonicalPath(p)
 		wsDirs[p] = true
 		wsDirs[rp] = true
-		if seenRealDirs[rp] {
+		if seenReal[rp] {
 			return
 		}
-		seenRealDirs[rp] = true
+		seenReal[rp] = true
 		queue = append(queue, p)
 		extraRoots = append(extraRoots, p)
 	}
-
-	if mod.Dir != "" {
-		enqueue(mod.Dir)
-	}
+	enqueue(mod.Dir)
 	for _, ws := range mod.Workspaces {
 		enqueue(ws)
 	}
@@ -185,105 +193,119 @@ func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, err
 			enqueue(repDir)
 		}
 	}
+	return wsDirs, extraRoots
+}
 
-	var files []string
-	var vendorMeta []string
+func collectTrackedFiles(absDir string, mod loader.Module, wsDirs map[string]bool, extraRoots []string, tests bool) ([]string, []string, error) {
+	var files, vendorMeta []string
 	walkRoot := func(root string) error {
 		return filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if path == root {
-					return nil
-				}
-				name := d.Name()
-				if name == "vendor" {
-					if mtxt := filepath.Join(path, "modules.txt"); fileExists(mtxt) {
-						files = append(files, mtxt)
-					}
-					vendorMeta = append(vendorMeta, collectVendorMeta(path)...)
-					return filepath.SkipDir
-				}
-				if name == "testdata" || name == "node_modules" ||
-					strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-					return filepath.SkipDir
-				}
-				if !wsDirs[path] && !wsDirs[canonicalPath(path)] {
-					if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
-						return filepath.SkipDir
-					}
-				}
-				return nil
-			}
-			if d.Type()&fs.ModeSymlink != 0 {
-				st, serr := os.Stat(path)
-				if serr != nil {
-					return nil
-				}
-				if st.IsDir() {
-					if d.Name() == "vendor" {
-						if mtxt := filepath.Join(path, "modules.txt"); fileExists(mtxt) {
-							files = append(files, mtxt)
-						}
-						vendorMeta = append(vendorMeta, collectVendorMeta(path)...)
-					}
-					return nil
-				}
-			}
-			name := d.Name()
-			if name == "go.mod" || name == "go.sum" || name == "go.work" || name == "go.work.sum" {
-				files = append(files, path)
-				return nil
-			}
-			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-				return nil
-			}
-			if strings.HasSuffix(name, ".go") {
-				if !tests && strings.HasSuffix(name, "_test.go") {
-					return nil
-				}
-				files = append(files, path)
-				return nil
-			}
-			if isCgoOrAsmFile(name) {
-				files = append(files, path)
-			}
-			return nil
+			return visitCacheEntry(root, path, d, walkErr, wsDirs, tests, &files, &vendorMeta)
 		})
 	}
-
 	if err := walkRoot(absDir); err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	walkedReal := map[string]bool{canonicalPath(absDir): true}
+	appendModMetadataFiles(absDir, mod, &files, &vendorMeta)
+	walkExtraCacheRoots(absDir, extraRoots, walkRoot)
+	if len(files) == 0 {
+		return nil, nil, fmt.Errorf("no files")
+	}
+	sort.Strings(files)
+	sort.Strings(vendorMeta)
+	return files, vendorMeta, nil
+}
+
+func visitCacheEntry(root, path string, d fs.DirEntry, walkErr error, wsDirs map[string]bool, tests bool, files, vendorMeta *[]string) error {
+	if walkErr != nil {
+		return nil
+	}
+	if d.IsDir() {
+		return visitCacheDir(root, path, d.Name(), wsDirs, files, vendorMeta)
+	}
+	if d.Type()&fs.ModeSymlink != 0 {
+		st, serr := os.Stat(path)
+		if serr != nil {
+			return nil
+		}
+		if st.IsDir() {
+			if d.Name() == "vendor" {
+				recordVendorDir(path, files, vendorMeta)
+			}
+			return nil
+		}
+	}
+	if isTrackedCacheFile(d.Name(), tests) {
+		*files = append(*files, path)
+	}
+	return nil
+}
+
+func visitCacheDir(root, path, name string, wsDirs map[string]bool, files, vendorMeta *[]string) error {
+	if path == root {
+		return nil
+	}
+	if name == "vendor" {
+		recordVendorDir(path, files, vendorMeta)
+		return filepath.SkipDir
+	}
+	if name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return filepath.SkipDir
+	}
+	if !wsDirs[path] && !wsDirs[canonicalPath(path)] {
+		if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
+			return filepath.SkipDir
+		}
+	}
+	return nil
+}
+
+func recordVendorDir(vdir string, files, vendorMeta *[]string) {
+	if mtxt := filepath.Join(vdir, "modules.txt"); fileExists(mtxt) {
+		*files = append(*files, mtxt)
+	}
+	*vendorMeta = append(*vendorMeta, collectVendorMeta(vdir)...)
+}
+
+func isTrackedCacheFile(name string, tests bool) bool {
+	if name == "go.mod" || name == "go.sum" || name == "go.work" || name == "go.work.sum" {
+		return true
+	}
+	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return false
+	}
+	if strings.HasSuffix(name, ".go") {
+		return tests || !strings.HasSuffix(name, "_test.go")
+	}
+	return isCgoOrAsmFile(name)
+}
+
+func appendModMetadataFiles(absDir string, mod loader.Module, files, vendorMeta *[]string) {
 	if mod.Dir != "" && mod.Dir != absDir {
 		for _, mf := range []string{"go.mod", "go.sum", "go.work", "go.work.sum"} {
-			p := filepath.Join(mod.Dir, mf)
-			if fileExists(p) {
-				files = append(files, p)
+			if p := filepath.Join(mod.Dir, mf); fileExists(p) {
+				*files = append(*files, p)
 			}
 		}
-		vdir := filepath.Join(mod.Dir, "vendor")
-		if mtxt := filepath.Join(vdir, "modules.txt"); fileExists(mtxt) {
-			files = append(files, mtxt)
-		}
-		vendorMeta = append(vendorMeta, collectVendorMeta(vdir)...)
+		recordVendorDir(filepath.Join(mod.Dir, "vendor"), files, vendorMeta)
 	}
 	if mod.WorkFile != "" {
 		for _, wf := range []string{mod.WorkFile, mod.WorkFile + ".sum"} {
 			if fileExists(wf) {
-				files = append(files, wf)
+				*files = append(*files, wf)
 			}
 		}
 	}
+}
+
+func walkExtraCacheRoots(absDir string, extraRoots []string, walkRoot func(string) error) {
 	realAbsDir := canonicalPath(absDir)
+	walkedReal := map[string]bool{realAbsDir: true}
 	for _, r := range extraRoots {
 		realR := canonicalPath(r)
 		if walkedReal[realR] {
 			continue
 		}
-		// Skip if r is already strictly under absDir (already walked by walkRoot(absDir)).
 		if strings.HasPrefix(realR, realAbsDir+string(filepath.Separator)) {
 			walkedReal[realR] = true
 			continue
@@ -294,12 +316,9 @@ func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, err
 		walkedReal[realR] = true
 		_ = walkRoot(r)
 	}
-	if len(files) == 0 {
-		return "", fmt.Errorf("no files")
-	}
-	sort.Strings(files)
-	sort.Strings(vendorMeta)
+}
 
+func collectGitDirs(absDir string, mod loader.Module, extraRoots []string) []string {
 	gitDirs := make([]string, 0, 3+len(extraRoots))
 	gitDirs = append(gitDirs, absDir)
 	if mod.Dir != "" {
@@ -308,12 +327,10 @@ func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, err
 	if mod.WorkFile != "" {
 		gitDirs = append(gitDirs, filepath.Dir(mod.WorkFile))
 	}
-	gitDirs = append(gitDirs, extraRoots...)
-	gitFps, err := gitRepoFingerprints(gitDirs)
-	if err != nil {
-		return "", err
-	}
+	return append(gitDirs, extraRoots...)
+}
 
+func hashCacheDigest(absDir string, tests bool, maxFileSizeMB float64, gitFps, vendorMeta, files []string) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00%v\x00",
 		cacheSchemaVersion, binarySelfFingerprint(), goBinaryFingerprint(),
@@ -337,7 +354,6 @@ func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, err
 		h.Write([]byte(vm))
 		h.Write([]byte{0})
 	}
-
 	prev := ""
 	for _, f := range files {
 		if f == prev {

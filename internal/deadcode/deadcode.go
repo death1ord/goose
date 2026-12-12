@@ -1655,13 +1655,17 @@ func SaveBaseline(p string, findings []*report.Finding, ver string) error {
 
 // BaselineKey builds the line-free identity key of a finding.
 func BaselineKey(f *report.Finding) string {
-	key := f.Kind + "|" + f.Path
+	var b strings.Builder
+	b.WriteString(f.Kind)
+	b.WriteByte('|')
+	b.WriteString(f.Path)
 	for _, field := range []string{"symbol", "package_name", "specifier", "comment", "receiver"} {
 		if v, ok := f.Extra[field]; ok {
-			key += "|" + fmt.Sprint(v)
+			b.WriteByte('|')
+			fmt.Fprint(&b, v)
 		}
 	}
-	return key
+	return b.String()
 }
 
 // Staleness reports how much of a loaded baseline still matches.

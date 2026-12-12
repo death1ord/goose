@@ -94,6 +94,7 @@ type Global struct {
 	OutputFile       string
 	SarifFile        string
 	ReportPathPrefix string
+	PprofFiles       []string
 
 	// Group selects buckets of a --group-by health run (exact keys, globs,
 	// !-negations). Only valid with health --group-by.
@@ -241,11 +242,14 @@ var (
 		},
 	}
 	listFlags = map[string]func(*Flags, string){
-		"--workspace": func(f *Flags, v string) { f.Workspace = appendCommaList(f.Workspace, v) },
-		"-w":          func(f *Flags, v string) { f.Workspace = appendCommaList(f.Workspace, v) },
-		"--only":      func(f *Flags, v string) { f.Only = appendCommaList(f.Only, v) },
-		"--skip":      func(f *Flags, v string) { f.Skip = appendCommaList(f.Skip, v) },
-		"--group":     func(f *Flags, v string) { f.Group = appendCommaList(f.Group, v) },
+		"--workspace":   func(f *Flags, v string) { f.Workspace = appendCommaList(f.Workspace, v) },
+		"-w":            func(f *Flags, v string) { f.Workspace = appendCommaList(f.Workspace, v) },
+		"--only":        func(f *Flags, v string) { f.Only = appendCommaList(f.Only, v) },
+		"--skip":        func(f *Flags, v string) { f.Skip = appendCommaList(f.Skip, v) },
+		"--group":       func(f *Flags, v string) { f.Group = appendCommaList(f.Group, v) },
+		"--pprof":       func(f *Flags, v string) { f.PprofFiles = appendCommaList(f.PprofFiles, v) },
+		"--cpu-profile": func(f *Flags, v string) { f.PprofFiles = appendCommaList(f.PprofFiles, v) },
+		"--mem-profile": func(f *Flags, v string) { f.PprofFiles = appendCommaList(f.PprofFiles, v) },
 	}
 )
 

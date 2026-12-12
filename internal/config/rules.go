@@ -43,6 +43,26 @@ var ruleDefaults = map[string]Severity{
 	"unclosed-body":       Warn, // http.Response.Body or sql.Rows not closed
 	"copylocks":           Warn, // passing a struct containing sync locks by value
 
+	// Data-structure & algorithmic optimizations.
+	"linear-search-in-loop":     Warn, // slices.Contains/Index or nested scan in loop (O(N*M))
+	"slice-prepend-in-loop":     Warn, // append([]T{x}, s...) or slices.Insert(s, 0, x) in loop
+	"slice-queue-shift":         Warn, // O(N^2) front shift or backing-array leak in queue loop
+	"sort-in-loop":              Warn, // sort/slices.Sort on outer slice inside loop (O(N^2 log N))
+	"string-concat-in-loop":     Warn, // string += inside loop (O(N^2))
+	"compile-in-loop":           Warn, // regexp/template compilation inside loop
+	"bad-sync-pool":             Warn, // non-pointer Put boxing or uncapped buffer returned to sync.Pool
+	"lock-held-across-io":       Warn, // blocking I/O or sleep executed while mutex lock is held
+	"exponential-recursion":     Warn, // 2+ unmemoized recursive self-calls in one expression
+	"json-roundtrip-clone":      Warn, // json.Marshal + json.Unmarshal deep clone on identical type
+	"rwmutex-never-rlocked":     Warn, // sync.RWMutex locked exclusively with zero RLock calls
+	"sort-for-extremum":         Off,  // sorting slice only to read [0] or [len-1]
+	"unpreallocated-collection": Off,  // slice/map populated unconditionally in known-len range without cap
+	"bytes-string-conv-in-loop": Off,  // strings.*(string(b)) or bytes.*([]byte(s)) inside loop
+	"range-val-copy":            Off,  // ranging by value over >=128-byte elements
+	"reflect-equal-comparable":  Off,  // reflect.DeepEqual on comparable types/slices/maps
+	"unbounded-goroutine-loop":  Off,  // spawning goroutines in range loop with no concurrency bound
+	"map-bool-set":              Off,  // local map[K]bool set only ever storing true
+
 	// Architecture.
 	"circular-dependencies": Error,
 	"package-cycle":         Error, // cycles between project modules

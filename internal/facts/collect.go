@@ -61,6 +61,7 @@ func Build(ld *loader.Loaded) *Project {
 	}
 	b.computeTypeSpans()
 	b.resolve()
+	b.finalizePerfIssues()
 	b.populateContainingKeys(ownSpans)
 	return b.proj
 }
@@ -75,6 +76,7 @@ type builder struct {
 	// test-binary package variant (a duplicate compilation with fresh
 	// types.Objects) can still resolve to its entity when the name is unique.
 	fieldKeys map[string][]Key
+	rwTracker *rwLockTracker
 	// aliasChecked guards the one-time alias-entity pass.
 }
 
@@ -222,6 +224,7 @@ func (b *builder) collectFile(e *loader.FileEntry) {
 		}
 	}
 	b.collectGoIssues(e, ff)
+	b.collectPerfIssues(e, ff)
 }
 
 var (

@@ -334,6 +334,9 @@ func appendCommonMCPFlags(argv []string, root string, args map[string]any) []str
 	if cs := argString(args, "changed_since", ""); cs != "" {
 		argv = append(argv, "--changed-since", cs)
 	}
+	if p := argString(args, "pprof", ""); p != "" {
+		argv = append(argv, "--pprof", p)
+	}
 	if argBool(args, "no_cache", false) {
 		argv = append(argv, "--no-cache")
 	}
@@ -431,6 +434,7 @@ func mcpToolDefinitions() []mcpTool {
 	rootProp := map[string]any{"type": "string", "description": "Project root directory (defaults to server working directory)."}
 	prodProp := map[string]any{"type": "boolean", "description": "Ignore _test.go files and analyze production code only."}
 	changedProp := map[string]any{"type": "string", "description": "Scope findings to files changed since this git ref (e.g. origin/main)."}
+	pprofProp := map[string]any{"type": "string", "description": "Optional Go CPU or memory pprof profile path to weight and escalate hot-path findings."}
 	return []mcpTool{
 		{
 			Name:        "goose_check_all",
@@ -441,13 +445,14 @@ func mcpToolDefinitions() []mcpTool {
 					"root":          rootProp,
 					"production":    prodProp,
 					"changed_since": changedProp,
+					"pprof":         pprofProp,
 					"path":          map[string]any{"type": "string", "description": "Optional sub-path filter."},
 				},
 			},
 		},
 		{
 			Name:        "goose_dead_code",
-			Description: "Find unused files, exports, unexported symbols, types, fields, methods, dependencies, and Go correctness/concurrency/leak/security issues.",
+			Description: "Find unused files, exports, unexported symbols, types, fields, methods, dependencies, and Go correctness/concurrency/leak/security/performance issues.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -455,6 +460,7 @@ func mcpToolDefinitions() []mcpTool {
 					"production":            prodProp,
 					"include_entry_exports": map[string]any{"type": "boolean", "description": "Check exported symbols in main/entry packages."},
 					"changed_since":         changedProp,
+					"pprof":                 pprofProp,
 				},
 			},
 		},

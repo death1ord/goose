@@ -29,6 +29,64 @@ const (
 	verdictFail auditVerdict = "fail"
 )
 
+type auditSettings struct {
+	brief       bool
+	gate        string
+	worsened    string
+	dcBaseline  string
+	hBaseline   string
+	dupBaseline string
+}
+
+func resolveAuditSettings(f *Flags, cfg *config.Config) (auditSettings, error) {
+	s := auditSettings{
+		brief:       f.BoolExtra["--brief"],
+		gate:        firstNonEmptyStr(f.Extra["--gate"], cfg.Audit.Gate, "new-only"),
+		worsened:    firstNonEmptyStr(f.Extra["--worsened"], cfg.Audit.Worsened, "warn"),
+		dcBaseline:  firstNonEmptyStr(aPath(f, "--dead-code-baseline"), cfg.Audit.DeadCodeBaseline),
+		hBaseline:   firstNonEmptyStr(aPath(f, "--health-baseline"), cfg.Audit.HealthBaseline),
+		dupBaseline: firstNonEmptyStr(aPath(f, "--dupes-baseline"), cfg.Audit.DupesBaseline),
+	}
+	if s.gate != "new-only" && s.gate != "all" {
+		return s, ErrUsage{"--gate must be new-only or all"}
+	}
+	if s.worsened != "warn" && s.worsened != "error" && s.worsened != "off" {
+		return s, ErrUsage{"--worsened must be warn, error, or off"}
+	}
+	return s, nil
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func resolveAuditBaseRef(f *Flags, repo gitx.Repo) (baseRef, baseDesc, mergeBase string, err error) {
+	baseRef, baseDesc = f.ChangedSince, "--base"
+	if baseRef == "" {
+		baseRef, baseDesc = os.Getenv("GOOSE_AUDIT_BASE"), "GOOSE_AUDIT_BASE"
+	}
+	if baseRef == "" {
+		baseRef, err = repo.DefaultBase()
+		baseDesc = "merge-base with default branch"
+		if err != nil || baseRef == "" {
+			return "", "", "", fmt.Errorf("cannot resolve an audit base; pass --base")
+		}
+	}
+	if !repo.ResolveRef(baseRef) {
+		return "", "", "", fmt.Errorf("invalid base ref %q", baseRef)
+	}
+	mergeBase, err = repo.MergeBase(baseRef)
+	if err != nil {
+		return "", "", "", fmt.Errorf("merge-base with %s failed: %w", baseRef, err)
+	}
+	return baseRef, baseDesc, mergeBase, nil
+}
+
 // runAudit implements goose audit: the changed-file quality gate combining
 // dead-code, complexity, and duplication, mirroring fallow's audit contract.
 func runAudit(ctx context.Context, f *Flags) int {
@@ -40,75 +98,24 @@ func runAudit(ctx context.Context, f *Flags) int {
 		fmt.Fprintln(os.Stderr, "goose: audit does not support --group-by")
 		return 2
 	}
-	brief := f.BoolExtra["--brief"]
 	start := time.Now()
-
 	ec, cfg, err := runContext(ctx, f)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
 	}
-
-	gate := ec.Cfg.Audit.Gate
-	if f.Extra["--gate"] != "" {
-		gate = f.Extra["--gate"]
+	s, err := resolveAuditSettings(f, ec.Cfg)
+	if err != nil {
+		return usage(err)
 	}
-	if gate == "" {
-		gate = "new-only"
-	}
-	if gate != "new-only" && gate != "all" {
-		return usage(ErrUsage{"--gate must be new-only or all"})
-	}
-	worsened := ec.Cfg.Audit.Worsened
-	if f.Extra["--worsened"] != "" {
-		worsened = f.Extra["--worsened"]
-	}
-	if worsened == "" {
-		worsened = "warn"
-	}
-	if worsened != "warn" && worsened != "error" && worsened != "off" {
-		return usage(ErrUsage{"--worsened must be warn, error, or off"})
-	}
-
-	dcBaseline := ec.Cfg.Audit.DeadCodeBaseline
-	if p := aPath(f, "--dead-code-baseline"); p != "" {
-		dcBaseline = p
-	}
-	hBaseline := ec.Cfg.Audit.HealthBaseline
-	if p := aPath(f, "--health-baseline"); p != "" {
-		hBaseline = p
-	}
-	dupBaseline := ec.Cfg.Audit.DupesBaseline
-	if p := aPath(f, "--dupes-baseline"); p != "" {
-		dupBaseline = p
-	}
-
 	repo := gitx.Open(cfg.Root)
 	if !repo.Inside || !gitx.Available() {
 		fmt.Fprintln(os.Stderr, "goose: audit needs a git repository")
 		return 2
 	}
-	baseRef := f.ChangedSince
-	baseDesc := "--base"
-	if baseRef == "" {
-		baseRef = os.Getenv("GOOSE_AUDIT_BASE")
-		baseDesc = "GOOSE_AUDIT_BASE"
-	}
-	if baseRef == "" {
-		baseRef, err = repo.DefaultBase()
-		baseDesc = "merge-base with default branch"
-		if err != nil || baseRef == "" {
-			fmt.Fprintln(os.Stderr, "goose: cannot resolve an audit base; pass --base")
-			return 2
-		}
-	}
-	if !repo.ResolveRef(baseRef) {
-		fmt.Fprintf(os.Stderr, "goose: invalid base ref %q\n", baseRef)
-		return 2
-	}
-	mergeBase, err := repo.MergeBase(baseRef)
+	baseRef, baseDesc, mergeBase, err := resolveAuditBaseRef(f, repo)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "goose: merge-base with %s failed: %v\n", baseRef, err)
+		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
 	}
 	changed, err := repo.ChangedFiles(baseRef)
@@ -116,135 +123,30 @@ func runAudit(ctx context.Context, f *Flags) int {
 		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
 	}
-	changedSet := map[string]bool{}
+	changedSet := make(map[string]bool, len(changed))
 	for _, p := range changed {
 		changedSet[p] = true
 	}
 
-	prodDC := f.Production || f.ProductionDC || f.BoolExtra["--production-dead-code"] || cfg.ProdFor("dead-code")
-	prodH := f.Production || f.ProductionH || f.BoolExtra["--production-health"] || cfg.ProdFor("health")
-	prodDup := f.Production || f.ProductionDupes || f.BoolExtra["--production-dupes"] || cfg.ProdFor("dupes")
-
-	// --- dead-code over the whole tree, scoped to changed files. ---
-	var dcFindings []*report.Finding
-	dcSkipped := contains(f.Skip, "dead-code")
-	if !dcSkipped && ec.Cfg.Audit.DeadCode != nil && !*ec.Cfg.Audit.DeadCode {
-		dcSkipped = true
+	dcScoped, dcSkipped, code := runAuditDeadCode(f, ec, cfg, s.dcBaseline, changedSet)
+	if code != 0 {
+		return code
 	}
-	if !dcSkipped {
-		doc := ec.DeadCode(deadcode.Options{
-			Production:          prodDC,
-			IncludeEntryExports: f.IncludeEntryExports || cfg.IncludeEntryExports,
-		})
-		if code := mergeArchitecture(f, ec, cfg, doc); code != 0 {
-			return code
-		}
-		dcFindings = doc.Findings
-		if dcBaseline != "" {
-			b, err := deadcode.LoadBaseline(dcBaseline)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "goose:", err)
-				return 2
-			}
-			dcFindings, _, _ = deadcode.SplitBaseline(dcFindings, b)
-		}
+	complexScoped, complexAll, healthSkipped := runAuditComplexity(f, ec, cfg, s.hBaseline, changedSet)
+	dupRes, dupesSkipped, code := runAuditDupes(f, ec, cfg, s.dupBaseline, changedSet, &dcScoped)
+	if code != 0 {
+		return code
 	}
-	var dcScoped []*report.Finding
-	for _, x := range dcFindings {
-		if !x.Hidden && changedSet[x.Path] {
-			dcScoped = append(dcScoped, x)
-		}
-	}
-
-	// --- complexity (health findings only), scoped to changed files. ---
-	complexScoped := []*report.Finding(nil)
-	healthSkipped := contains(f.Skip, "health")
-	if !healthSkipped && ec.Cfg.Audit.Health != nil && !*ec.Cfg.Audit.Health {
-		healthSkipped = true
-	}
-	var complexAll []health.Finding
-	if !healthSkipped {
-		res := ec.Health(engine.HealthInput{
-			Options:  health.Options{Complexity: true, Production: prodH},
-			Coverage: f.Extra["--coverage"],
-		})
-		complexAll = res.Findings
-		for _, hf := range res.Findings {
-			if len(hf.Exceeded) == 0 || !changedSet[hf.Path] {
-				continue
-			}
-			sev := report.HealthFindingSeverity(cfg, hf)
-			complexScoped = append(complexScoped, complexityFinding(hf, sev))
-		}
-		if hBaseline != "" {
-			complexScoped = filterHealthBaseline(complexScoped, hBaseline)
-		}
-	}
-
-	// --- dupes restricted to groups with a changed instance. ---
-	dupRes := (*dupes.Result)(nil)
-	dupesSkipped := contains(f.Skip, "dupes")
-	if !dupesSkipped && ec.Cfg.Audit.Dupes != nil && !*ec.Cfg.Audit.Dupes {
-		dupesSkipped = true
-	}
-	if !dupesSkipped {
-		opts := dupes.FromConfig(cfg)
-		if prodDup {
-			opts.Ignore = prodDupIgnore(cfg)
-		}
-		dupRes = ec.Dupes(opts, changedSet)
-		if dupBaseline != "" {
-			b, err := dupes.LoadBaseline(dupBaseline)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "goose:", err)
-				return 2
-			}
-			dupes.ApplyBaseline(dupRes, b)
-		}
-		if dupRes != nil && cfg.RuleEnabled("diverged-clone-sibling") {
-			dcScoped = append(dcScoped, dupes.DivergedCloneSiblings(dupRes.Groups, changedSet, cfg)...)
-		}
-	}
-
-	// --- diff-based PR hygiene checks (added-suppression, weakened-tests, test-only-branch, added-dependency). ---
 	if hygiene := collectAuditHygiene(repo, cfg, mergeBase, changed, changedSet); len(hygiene) > 0 {
 		dcScoped = append(dcScoped, hygiene...)
 	}
 
-	// --- attribution: which findings did the changeset introduce? ---
-	attr := auditAttribution{Gate: gate, Worsened: worsened}
-	dupIntroduced := map[string]bool{}
-	baseSkipped := false
-	if gate == "new-only" && (len(dcScoped) > 0 || len(complexScoped) > 0 || (dupRes != nil && len(dupRes.Groups) > 0)) {
-		base, err := baseSnapshot(ctx, cfg, mergeBase)
-		if err != nil {
-			baseSkipped = true
-			if !f.Quiet {
-				fmt.Fprintf(os.Stderr, "Note: base snapshot unavailable (%v); every finding counts as introduced.\n", err)
-			}
-		} else {
-			annotateIntroducedDC(dcScoped, &attr, base.dcKeys)
-			annotateIntroducedComplex(complexScoped, &attr, base.complexKeys, base.complexCC, worsened)
-			if dupRes != nil {
-				for i := range dupRes.Groups {
-					key := dupRes.Groups[i].Fingerprint + ":" + strconv.Itoa(len(dupRes.Groups[i].Instances))
-					intro := !base.dupKeys[key]
-					dupIntroduced[dupRes.Groups[i].Fingerprint] = intro
-					if intro {
-						attr.DupIntroduced++
-					} else {
-						attr.DupInherited++
-					}
-				}
-			}
-		}
-	}
-
-	summary, verdict := auditDecide(dcScoped, complexScoped, dupRes, gate, worsened, f.FailOnIssues)
+	attr, dupIntroduced, baseSkipped := computeAuditAttribution(ctx, f, cfg, mergeBase, s.gate, s.worsened, dcScoped, complexScoped, dupRes)
+	summary, verdict := auditDecide(dcScoped, complexScoped, dupRes, s.gate, s.worsened, f.FailOnIssues)
 	elapsed := time.Since(start).Milliseconds()
 
 	cmd := "audit"
-	if brief {
+	if s.brief {
 		cmd = "review"
 	}
 	out := auditOutput{
@@ -262,7 +164,120 @@ func runAudit(ctx context.Context, f *Flags) int {
 		ChangedFiles:        changed,
 		BaseSnapshotSkipped: baseSkipped,
 	}
+	return emitAuditResult(f, cfg, out, verdict, s.gate, s.brief, dcScoped, dcSkipped, complexScoped, complexAll, healthSkipped, dupRes, dupesSkipped, dupIntroduced, elapsed)
+}
 
+func runAuditDeadCode(f *Flags, ec *engine.Context, cfg *config.Config, dcBaseline string, changedSet map[string]bool) ([]*report.Finding, bool, int) {
+	prodDC := f.Production || f.ProductionDC || f.BoolExtra["--production-dead-code"] || cfg.ProdFor("dead-code")
+	skipped := contains(f.Skip, "dead-code") || (ec.Cfg.Audit.DeadCode != nil && !*ec.Cfg.Audit.DeadCode)
+	if skipped {
+		return nil, true, 0
+	}
+	doc := ec.DeadCode(deadcode.Options{
+		Production:          prodDC,
+		IncludeEntryExports: f.IncludeEntryExports || cfg.IncludeEntryExports,
+	})
+	if code := mergeArchitecture(f, ec, cfg, doc); code != 0 {
+		return nil, false, code
+	}
+	findings := doc.Findings
+	if dcBaseline != "" {
+		b, err := deadcode.LoadBaseline(dcBaseline)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "goose:", err)
+			return nil, false, 2
+		}
+		findings, _, _ = deadcode.SplitBaseline(findings, b)
+	}
+	var scoped []*report.Finding
+	for _, x := range findings {
+		if !x.Hidden && changedSet[x.Path] {
+			scoped = append(scoped, x)
+		}
+	}
+	return scoped, false, 0
+}
+
+func runAuditComplexity(f *Flags, ec *engine.Context, cfg *config.Config, hBaseline string, changedSet map[string]bool) ([]*report.Finding, []health.Finding, bool) {
+	prodH := f.Production || f.ProductionH || f.BoolExtra["--production-health"] || cfg.ProdFor("health")
+	skipped := contains(f.Skip, "health") || (ec.Cfg.Audit.Health != nil && !*ec.Cfg.Audit.Health)
+	if skipped {
+		return nil, nil, true
+	}
+	res := ec.Health(engine.HealthInput{
+		Options:  health.Options{Complexity: true, Production: prodH},
+		Coverage: f.Extra["--coverage"],
+	})
+	var scoped []*report.Finding
+	for _, hf := range res.Findings {
+		if len(hf.Exceeded) == 0 || !changedSet[hf.Path] {
+			continue
+		}
+		sev := report.HealthFindingSeverity(cfg, hf)
+		scoped = append(scoped, complexityFinding(hf, sev))
+	}
+	if hBaseline != "" {
+		scoped = filterHealthBaseline(scoped, hBaseline)
+	}
+	return scoped, res.Findings, false
+}
+
+func runAuditDupes(f *Flags, ec *engine.Context, cfg *config.Config, dupBaseline string, changedSet map[string]bool, dcScoped *[]*report.Finding) (*dupes.Result, bool, int) {
+	prodDup := f.Production || f.ProductionDupes || f.BoolExtra["--production-dupes"] || cfg.ProdFor("dupes")
+	skipped := contains(f.Skip, "dupes") || (ec.Cfg.Audit.Dupes != nil && !*ec.Cfg.Audit.Dupes)
+	if skipped {
+		return nil, true, 0
+	}
+	opts := dupes.FromConfig(cfg)
+	if prodDup {
+		opts.Ignore = prodDupIgnore(cfg)
+	}
+	dupRes := ec.Dupes(opts, changedSet)
+	if dupBaseline != "" {
+		b, err := dupes.LoadBaseline(dupBaseline)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "goose:", err)
+			return nil, false, 2
+		}
+		dupes.ApplyBaseline(dupRes, b)
+	}
+	if dupRes != nil && cfg.RuleEnabled("diverged-clone-sibling") {
+		*dcScoped = append(*dcScoped, dupes.DivergedCloneSiblings(dupRes.Groups, changedSet, cfg)...)
+	}
+	return dupRes, false, 0
+}
+
+func computeAuditAttribution(ctx context.Context, f *Flags, cfg *config.Config, mergeBase, gate, worsened string, dcScoped, complexScoped []*report.Finding, dupRes *dupes.Result) (auditAttribution, map[string]bool, bool) {
+	attr := auditAttribution{Gate: gate, Worsened: worsened}
+	dupIntroduced := map[string]bool{}
+	if gate != "new-only" || (len(dcScoped) == 0 && len(complexScoped) == 0 && (dupRes == nil || len(dupRes.Groups) == 0)) {
+		return attr, dupIntroduced, false
+	}
+	base, err := baseSnapshot(ctx, cfg, mergeBase)
+	if err != nil {
+		if !f.Quiet {
+			fmt.Fprintf(os.Stderr, "Note: base snapshot unavailable (%v); every finding counts as introduced.\n", err)
+		}
+		return attr, dupIntroduced, true
+	}
+	annotateIntroducedDC(dcScoped, &attr, base.dcKeys)
+	annotateIntroducedComplex(complexScoped, &attr, base.complexKeys, base.complexCC, worsened)
+	if dupRes != nil {
+		for i := range dupRes.Groups {
+			key := dupRes.Groups[i].Fingerprint + ":" + strconv.Itoa(len(dupRes.Groups[i].Instances))
+			intro := !base.dupKeys[key]
+			dupIntroduced[dupRes.Groups[i].Fingerprint] = intro
+			if intro {
+				attr.DupIntroduced++
+			} else {
+				attr.DupInherited++
+			}
+		}
+	}
+	return attr, dupIntroduced, false
+}
+
+func emitAuditResult(f *Flags, cfg *config.Config, out auditOutput, verdict auditVerdict, gate string, brief bool, dcScoped []*report.Finding, dcSkipped bool, complexScoped []*report.Finding, complexAll []health.Finding, healthSkipped bool, dupRes *dupes.Result, dupesSkipped bool, dupIntroduced map[string]bool, elapsed int64) int {
 	if f.SarifFile != "" {
 		sarifDoc := report.NewDoc("audit")
 		sarifDoc.Findings = append(sarifDoc.Findings, dcScoped...)
@@ -272,9 +287,8 @@ func runAudit(ctx context.Context, f *Flags) int {
 		}
 		writeSarifSidecar(f, sarifDoc, cfg.Root)
 	}
-
-	// Machine formats get the full envelope built from sub-sections.
-	if f.Format == "json" {
+	switch f.Format {
+	case "json":
 		out.DeadCode = dcSub(dcScoped, dcSkipped)
 		out.Complexity = complexSub(complexScoped, complexAll, healthSkipped)
 		if dupRes != nil {
@@ -284,61 +298,60 @@ func runAudit(ctx context.Context, f *Flags) int {
 		}
 		txt, _ := report.JSONStringIndent(out)
 		writeOutput(f, txt)
-	} else if f.Format == "human" || f.Format == "" {
+	case "human", "":
 		writeOutput(f, auditHuman(f, out, dcScoped, complexScoped, dupRes, dupIntroduced, elapsed))
-	} else {
-		// Everything else: aggregate findings into a normal doc and render it.
-		doc := report.NewDoc("audit")
-		doc.Envelope["kind"] = "audit"
-		doc.Envelope["schema_version"] = 7
-		doc.Envelope["verdict"] = string(verdict)
-		doc.Envelope["command"] = "audit"
-		doc.Envelope["changed_files_count"] = len(changed)
-		doc.Envelope["base_ref"] = mergeBase
-		doc.Envelope["head_sha"] = out.HeadSHA
-		doc.Envelope["attribution"] = attr
-		doc.ElapsedMS = elapsed
-		doc.Findings = append(doc.Findings, dcScoped...)
-		doc.Findings = append(doc.Findings, complexScoped...)
-		doc.Summary = map[string]any{
-			"total_issues": len(dcScoped) + len(complexScoped),
-		}
-		if dupRes != nil {
-			doc.Findings = append(doc.Findings, dupRes.Doc(0, f.FailOnIssues, true, 0).Findings...)
-			doc.Summary["duplication_clone_groups"] = dupRes.Stats.CloneGroups
-		}
-		doc.Gates["audit-verdict"] = &report.Gate{
-			Status: verdictGate(verdict), Enforced: !brief,
-			Observed: summary, Threshold: gate,
-		}
-		code := emit(f, doc, cfg.Root, false)
-		if brief && code == 1 {
-			return 0 // the review surface is advisory and never fails
-		}
-		return code
+	default:
+		return emitAuditSharedDoc(f, cfg, out, verdict, gate, brief, dcScoped, complexScoped, dupRes, elapsed)
 	}
-
 	if !f.Quiet && f.Format != "json" {
-		label := "audit"
-		if brief {
-			label = "review"
-		}
-		mark := "✓"
-		if verdict == verdictFail {
-			mark = "✗"
-		} else if verdict == verdictWarn {
-			mark = "⚠"
-		}
-		if brief && verdict == verdictFail {
-			// Review is advisory: report the verdict but keep the run green.
-			mark = "⚠"
-		}
-		fmt.Fprintf(os.Stderr, "%s %s %s · %d changed files (%.2fs)\n", mark, label, verdict, len(changed), float64(elapsed)/1000)
+		printAuditFooter(out.Command, verdict, brief, out.ChangedFilesCount, elapsed)
 	}
 	if verdict == verdictFail && !brief {
 		return 1
 	}
 	return 0
+}
+
+func emitAuditSharedDoc(f *Flags, cfg *config.Config, out auditOutput, verdict auditVerdict, gate string, brief bool, dcScoped, complexScoped []*report.Finding, dupRes *dupes.Result, elapsed int64) int {
+	doc := report.NewDoc("audit")
+	doc.Envelope["kind"] = "audit"
+	doc.Envelope["schema_version"] = 7
+	doc.Envelope["verdict"] = string(verdict)
+	doc.Envelope["command"] = "audit"
+	doc.Envelope["changed_files_count"] = out.ChangedFilesCount
+	doc.Envelope["base_ref"] = out.BaseRef
+	doc.Envelope["head_sha"] = out.HeadSHA
+	doc.Envelope["attribution"] = out.Attribution
+	doc.ElapsedMS = elapsed
+	doc.Findings = append(doc.Findings, dcScoped...)
+	doc.Findings = append(doc.Findings, complexScoped...)
+	doc.Summary = map[string]any{"total_issues": len(dcScoped) + len(complexScoped)}
+	if dupRes != nil {
+		doc.Findings = append(doc.Findings, dupRes.Doc(0, f.FailOnIssues, true, 0).Findings...)
+		doc.Summary["duplication_clone_groups"] = dupRes.Stats.CloneGroups
+	}
+	doc.Gates["audit-verdict"] = &report.Gate{
+		Status: verdictGate(verdict), Enforced: !brief,
+		Observed: out.Summary, Threshold: gate,
+	}
+	code := emit(f, doc, cfg.Root, false)
+	if brief && code == 1 {
+		return 0
+	}
+	return code
+}
+
+func printAuditFooter(label string, verdict auditVerdict, brief bool, changedCount int, elapsed int64) {
+	mark := "✓"
+	if verdict == verdictFail {
+		mark = "✗"
+	} else if verdict == verdictWarn {
+		mark = "⚠"
+	}
+	if brief && verdict == verdictFail {
+		mark = "⚠"
+	}
+	fmt.Fprintf(os.Stderr, "%s %s %s · %d changed files (%.2fs)\n", mark, label, verdict, changedCount, float64(elapsed)/1000)
 }
 
 // ---------------------------------------------------------------------------
