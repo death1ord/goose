@@ -330,6 +330,7 @@ type SDKPattern struct {
 type Flags struct {
 	SDKPatterns            []SDKPattern `json:"sdkPatterns"`
 	EnvPrefixes            []string     `json:"envPrefixes"`
+	Stale                  []string     `json:"stale"`
 	ConfigObjectHeuristics bool         `json:"configObjectHeuristics"`
 	VendorKeyPrefix        string       `json:"vendorKeyPrefix"`
 }
@@ -752,7 +753,6 @@ func loadNpmExtendRaw(pkg, from string, opts LoadOptions, seen []string, depth i
 	}
 	return nil, nil, fmt.Errorf("cannot resolve npm extends %q from %s", pkg, from)
 }
-
 
 func decodeStrict(data []byte, target *Config) error {
 	dec := json.NewDecoder(strings.NewReader(string(data)))

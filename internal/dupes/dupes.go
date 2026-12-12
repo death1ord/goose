@@ -873,6 +873,14 @@ func (r *Result) Doc(threshold float64, failOnIssues, fragments bool, elapsed in
 	doc.ElapsedMS = elapsed
 	// Shared-format findings.
 	for _, g := range r.Groups {
+		var files []string
+		seenF := map[string]bool{}
+		for _, in := range g.Instances {
+			if !seenF[in.Path] {
+				seenF[in.Path] = true
+				files = append(files, in.Path)
+			}
+		}
 		doc.Findings = append(doc.Findings, &report.Finding{
 			Kind: "clone-group", Rule: "duplicated-code",
 			Path: g.Instances[0].Path, Line: g.Instances[0].StartLine,
@@ -881,7 +889,7 @@ func (r *Result) Doc(threshold float64, failOnIssues, fragments bool, elapsed in
 			ID:       g.Fingerprint,
 			Extra: map[string]any{
 				"fingerprint": g.Fingerprint, "instances": len(g.Instances),
-				"lines": g.Lines, "tokens": g.Tokens,
+				"lines": g.Lines, "tokens": g.Tokens, "files": files,
 			},
 		})
 	}

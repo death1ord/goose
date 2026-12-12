@@ -274,7 +274,6 @@ func (t *Trend) ScoreComparable() bool {
 	return false
 }
 
-
 // BuildTrend compares the current vital signs (and optionally score) against
 // a baseline snapshot, following fallow's health_trend: per-metric deltas,
 // direction with tolerance, stored score never re-derived, and a score delta

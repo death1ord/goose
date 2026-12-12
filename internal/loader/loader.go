@@ -206,8 +206,12 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 	if opts.Dir == "" {
 		opts.Dir = "."
 	}
+	mod, err := FindModule(opts.Dir)
+	if err != nil {
+		return nil, err
+	}
 	if len(opts.Patterns) == 0 {
-		opts.Patterns = []string{"./..."}
+		opts.Patterns = defaultLoadPatterns(opts.Dir, mod)
 	}
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
@@ -277,10 +281,6 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 			}
 		}
 	}
-	mod, err := FindModule(opts.Dir)
-	if err != nil {
-		return nil, err
-	}
 	out.Module = mod
 	if len(out.Files) == 0 {
 		if len(out.TypeErrors) > 0 {
@@ -289,6 +289,42 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 		return out, fmt.Errorf("no Go packages found under %s", opts.Dir)
 	}
 	return out, nil
+}
+
+func defaultLoadPatterns(dir string, mod Module) []string {
+	if mod.Path != "" || len(mod.Workspaces) == 0 {
+		return []string{"./..."}
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return []string{"./..."}
+	}
+	var patterns []string
+	seen := map[string]bool{}
+	for _, ws := range mod.Workspaces {
+		pat := ""
+		if rel, rerr := filepath.Rel(absDir, ws); rerr == nil {
+			rel = filepath.ToSlash(rel)
+			switch {
+			case rel == ".":
+				pat = "./..."
+			case !strings.HasPrefix(rel, ".."):
+				pat = "./" + rel + "/..."
+			default:
+				pat = rel + "/..."
+			}
+		} else {
+			pat = filepath.ToSlash(filepath.Join(ws, "..."))
+		}
+		if pat != "" && !seen[pat] {
+			seen[pat] = true
+			patterns = append(patterns, pat)
+		}
+	}
+	if len(patterns) == 0 {
+		return []string{"./..."}
+	}
+	return patterns
 }
 
 // LoadSyntax discovers and parses project .go files directly via go/build and

@@ -115,7 +115,7 @@ func readMCPMessage(br *bufio.Reader) ([]byte, bool, error) {
 			}
 			continue
 		}
-		if strings.HasPrefix( strings.ToLower(trimmed), "content-length:") {
+		if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
 			return readContentLengthBody(br, trimmed)
 		}
 		return []byte(trimmed), false, nil
@@ -307,7 +307,7 @@ func buildMCPToolArgv(name string, args map[string]any, defaultRoot string) ([]s
 		if target == "" {
 			return nil, errors.New("missing required argument: target (e.g. internal/pkg/file.go:Symbol)")
 		}
-		argv := []string{"dead-code", "--trace", target}
+		argv := []string{"dead-code", "--quiet", "--trace", target}
 		if root != "" {
 			argv = append(argv, "--root", root)
 		}
@@ -324,6 +324,7 @@ func buildMCPToolArgv(name string, args map[string]any, defaultRoot string) ([]s
 }
 
 func appendCommonMCPFlags(argv []string, root string, args map[string]any) []string {
+	argv = append(argv, "--quiet")
 	if root != "" {
 		argv = append(argv, "--root", root)
 	}
@@ -380,27 +381,50 @@ func executeCapturedCLI(ctx context.Context, argv []string) (string, int) {
 	defer mcpCaptureMu.Unlock()
 
 	origOut, origErr := os.Stdout, os.Stderr
-	rPipe, wPipe, err := os.Pipe()
+	outR, outW, err := os.Pipe()
 	if err != nil {
-		return fmt.Sprintf("failed to allocate stdio pipe: %v", err), 2
+		return fmt.Sprintf("failed to allocate stdout pipe: %v", err), 2
 	}
-	os.Stdout = wPipe
-	os.Stderr = wPipe
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return fmt.Sprintf("failed to allocate stderr pipe: %v", err), 2
+	}
+	os.Stdout = outW
+	os.Stderr = errW
 
 	outCh := make(chan string, 1)
+	errCh := make(chan string, 1)
 	go func() {
 		var buf bytes.Buffer
-		_, _ = io.Copy(&buf, rPipe)
+		_, _ = io.Copy(&buf, outR)
 		outCh <- buf.String()
+	}()
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, errR)
+		errCh <- buf.String()
 	}()
 
 	code := Run(ctx, argv)
-	_ = wPipe.Close()
+	_ = outW.Close()
+	_ = errW.Close()
 	os.Stdout = origOut
 	os.Stderr = origErr
-	out := <-outCh
-	_ = rPipe.Close()
-	return strings.TrimSpace(out), code
+	outStr := strings.TrimSpace(<-outCh)
+	errStr := strings.TrimSpace(<-errCh)
+	_ = outR.Close()
+	_ = errR.Close()
+	if code == 2 || outStr == "" {
+		if outStr != "" && errStr != "" {
+			return outStr + "\n" + errStr, code
+		}
+		if errStr != "" {
+			return errStr, code
+		}
+	}
+	return outStr, code
 }
 
 func mcpToolDefinitions() []mcpTool {
@@ -522,4 +546,3 @@ func mcpToolDefinitions() []mcpTool {
 		},
 	}
 }
-

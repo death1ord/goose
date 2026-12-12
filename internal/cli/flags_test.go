@@ -236,4 +236,3 @@ func TestReportDocMethods(t *testing.T) {
 		t.Errorf("BySection returned empty map")
 	}
 }
-

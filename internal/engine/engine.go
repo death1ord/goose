@@ -353,7 +353,7 @@ func churnWindowLabel(w string) string {
 // Standard library and unresolved imports.
 // ---------------------------------------------------------------------------
 
-var importErrRe = regexp.MustCompile(`^(.*?)(\d+):(\d+):.*?could not import ([^\s(]+)`)
+var importErrRe = regexp.MustCompile(`^(.*?):(\d+):(\d+):.*?could not import ([^\s(]+)`)
 
 // UnresolvedImports extracts import paths that failed to resolve, from the
 // type-check errors. It reports the declaring file and line of the import.

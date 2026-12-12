@@ -482,17 +482,26 @@ func buildModule(root string) (int, string, error) {
 	return code, buf.String(), err
 }
 
-// removeRequires drops the named modules from require blocks of go.mod text,
-// preserving formatting everywhere else.
+// removeRequires drops the named modules from require blocks (and matching
+// replace directives) of go.mod text, preserving formatting everywhere else.
 func removeRequires(src []byte, modules []string) ([]byte, bool) {
 	mf, err := modfile.Parse("go.mod", src, nil)
 	if err != nil {
 		return src, false
 	}
+	dropSet := map[string]bool{}
 	removed := false
 	for _, m := range modules {
+		dropSet[m] = true
 		if err := mf.DropRequire(m); err == nil {
 			removed = true
+		}
+	}
+	for _, rep := range append([]*modfile.Replace{}, mf.Replace...) {
+		if dropSet[rep.Old.Path] {
+			if err := mf.DropReplace(rep.Old.Path, rep.Old.Version); err == nil {
+				removed = true
+			}
 		}
 	}
 	if !removed {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -98,5 +99,85 @@ func main() {
 	parts := strings.SplitN(framedOut.String(), "\r\n\r\n", 2)
 	if len(parts) != 2 || json.Unmarshal([]byte(parts[1]), &dummy) != nil {
 		t.Errorf("invalid Content-Length framed JSON payload: %q", framedOut.String())
+	}
+}
+
+func TestRegressionAuditHygieneSarifFixGuardAndOnlySkip(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitCmd := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(gitBin, append([]string{"-C", dir}, args...)...)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+	}
+
+	gitCmd("init", "-q", "-b", "main")
+	gitCmd("config", "user.email", "test@example.com")
+	gitCmd("config", "user.name", "Test")
+
+	write("deps/ext/go.mod", "module example.com/ext\n\ngo 1.24\n")
+	write("deps/ext/ext.go", "package ext\n\nfunc E() int { return 1 }\n")
+	write("go.mod", "module example.com/regcli\n\ngo 1.24\n")
+	write(".gooserc.json", `{"rules":{"added-dependency":"warn","added-suppression":"warn","weakened-tests":"warn","test-only-branch":"warn"}}`)
+	write("main.go", "package main\n\nfunc Live() int { return 1 }\nfunc deadOne() {}\nfunc main() { _ = Live() }\n")
+	write("main_test.go", "package main\n\nimport \"testing\"\n\nfunc TestLive(t *testing.T) {\n\tif Live() != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n")
+	gitCmd("add", ".")
+	gitCmd("commit", "-q", "-m", "base")
+	gitCmd("checkout", "-q", "-b", "feat")
+
+	// 1. Bare --only / --skip and --sarif-file.
+	sarifPath := filepath.Join(dir, "out.sarif")
+	outOnly, code := executeCapturedCLI(context.Background(), []string{"--root", dir, "--only", "dead-code", "--format", "json", "--sarif-file", sarifPath})
+	if code != 0 {
+		t.Fatalf("bare --only dead-code failed: code=%d out=%s", code, outOnly)
+	}
+	if !strings.Contains(outOnly, "deadOne") || strings.Contains(outOnly, "health_score") {
+		t.Errorf("bare --only dead-code did not isolate dead-code: %s", outOnly)
+	}
+	if _, serr := os.Stat(sarifPath); serr != nil {
+		t.Errorf("expected --sarif-file %s to be written: %v", sarifPath, serr)
+	}
+	_ = os.Remove(sarifPath)
+
+	// 2. Dirty worktree guard for fix --yes without --force.
+	write("go.mod", "module example.com/regcli\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => ./deps/ext\n")
+	write("main.go", "package main\n\nimport (\n\t\"testing\"\n\t\"example.com/ext\"\n)\n\n// goose-ignore-next-line unused-unexported -- keep\nfunc sup() {}\nfunc Live() int {\n\tif testing.Testing() {\n\t\treturn 0\n\t}\n\treturn ext.E()\n}\nfunc main() { _ = Live() }\n")
+	write("main_test.go", "package main\n\nimport \"testing\"\n\nfunc TestLive(t *testing.T) {\n\tt.Skip(\"skip\")\n}\n")
+
+	outFix, fixCode := executeCapturedCLI(context.Background(), []string{"fix", "--root", dir, "--yes"})
+	if fixCode != 2 || !strings.Contains(outFix, "uncommitted changes") {
+		t.Errorf("expected fix --yes on dirty repo to exit 2, got code=%d out=%q", fixCode, outFix)
+	}
+
+	// 3. Audit diff hygiene rules: added-dependency, added-suppression, test-only-branch, weakened-tests.
+	outAudit, auditCode := executeCapturedCLI(context.Background(), []string{"audit", "--root", dir, "--base", "main", "--format", "json"})
+	if auditCode != 0 {
+		t.Fatalf("expected warn-only audit exit 0, got %d: %s", auditCode, outAudit)
+	}
+	for _, want := range []string{`"verdict": "warn"`, "added-dependency", "added-suppression", "test-only-branch", "weakened-tests"} {
+		if !strings.Contains(outAudit, want) {
+			t.Errorf("audit output missing %q:\n%s", want, outAudit)
+		}
+	}
+
+	// 4. MCP stdout/stderr separation: goose_trace must not leak "loaded config:".
+	outTrace, traceCode := executeCapturedCLI(context.Background(), []string{"dead-code", "--quiet", "--root", dir, "--trace", "main.go:Live"})
+	if traceCode != 0 || strings.Contains(outTrace, "loaded config:") || !strings.Contains(outTrace, "func Live") {
+		t.Errorf("unexpected trace output (code=%d): %q", traceCode, outTrace)
 	}
 }

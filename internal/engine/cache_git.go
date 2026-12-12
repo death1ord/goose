@@ -320,4 +320,3 @@ func gitRun(gitPath, dir string, args ...string) (string, error) {
 	}
 	return string(out), nil
 }
-

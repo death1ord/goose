@@ -206,6 +206,11 @@ func runAudit(ctx context.Context, f *Flags) int {
 		}
 	}
 
+	// --- diff-based PR hygiene checks (added-suppression, weakened-tests, test-only-branch, added-dependency). ---
+	if hygiene := collectAuditHygiene(repo, cfg, mergeBase, changed, changedSet); len(hygiene) > 0 {
+		dcScoped = append(dcScoped, hygiene...)
+	}
+
 	// --- attribution: which findings did the changeset introduce? ---
 	attr := auditAttribution{Gate: gate, Worsened: worsened}
 	dupIntroduced := map[string]bool{}
@@ -256,6 +261,16 @@ func runAudit(ctx context.Context, f *Flags) int {
 		Attribution:         attr,
 		ChangedFiles:        changed,
 		BaseSnapshotSkipped: baseSkipped,
+	}
+
+	if f.SarifFile != "" {
+		sarifDoc := report.NewDoc("audit")
+		sarifDoc.Findings = append(sarifDoc.Findings, dcScoped...)
+		sarifDoc.Findings = append(sarifDoc.Findings, complexScoped...)
+		if dupRes != nil {
+			sarifDoc.Findings = append(sarifDoc.Findings, dupRes.Doc(0, f.FailOnIssues, true, 0).Findings...)
+		}
+		writeSarifSidecar(f, sarifDoc, cfg.Root)
 	}
 
 	// Machine formats get the full envelope built from sub-sections.

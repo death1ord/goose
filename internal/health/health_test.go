@@ -192,4 +192,3 @@ func TestCoverageMatchFilesAndFilePercent(t *testing.T) {
 		t.Errorf("FilePercent on nil coverage should return nil")
 	}
 }
-

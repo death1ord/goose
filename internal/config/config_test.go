@@ -193,4 +193,3 @@ func TestRuleNames(t *testing.T) {
 		t.Fatalf("RuleNames returned empty slice")
 	}
 }
-

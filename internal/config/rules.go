@@ -28,13 +28,13 @@ var ruleDefaults = map[string]Severity{
 	"duplicate-exports":         Off,   // Go commonly exports the same name from many packages
 	"private-type-leaks":        Off,   // exported API exposing an unexported type
 	"deprecated-exports-in-use": Off,
-	"write-only-fields":         Off,   // struct fields written/initialized but never read
-	"write-only-variables":      Off,   // package vars assigned but never read
-	"can-be-unexported":         Off,   // exported symbols used only within their own package
-	"unused-interface-methods":  Off,   // interface methods never called on the interface
-	"unused-parameters":         Off,   // function parameters never read in the body
-	"unused-receivers":          Off,   // method receivers never read in the body
-	"struct-padding":            Off,   // struct field ordering wastes alignment padding
+	"write-only-fields":         Off, // struct fields written/initialized but never read
+	"write-only-variables":      Off, // package vars assigned but never read
+	"can-be-unexported":         Off, // exported symbols used only within their own package
+	"unused-interface-methods":  Off, // interface methods never called on the interface
+	"unused-parameters":         Off, // function parameters never read in the body
+	"unused-receivers":          Off, // method receivers never read in the body
+	"struct-padding":            Off, // struct field ordering wastes alignment padding
 
 	// Go correctness & runtime hazards.
 	"nil-error-interface": Warn, // returning a typed nil pointer as an error/interface
@@ -86,24 +86,24 @@ var ruleDefaults = map[string]Severity{
 
 // ruleAliases maps accepted spellings to canonical names.
 var ruleAliases = map[string]string{
-	"circular-dependency":     "circular-dependencies",
-	"package-cycles":          "package-cycle",
-	"unused-export":           "unused-exports",
-	"unused-file":             "unused-files",
-	"unused-type":             "unused-types",
-	"unused-field":            "unused-fields",
-	"unused-method":           "unused-methods",
-	"unused-constant":         "unused-constants",
-	"unused-variable":         "unused-variables",
-	"unused-dependency":       "unused-dependencies",
-	"unresolved-import":       "unresolved-imports",
-	"boundary-violations":     "boundary-violation",
-	"duplication":             "duplicated-code",
-	"duplicate-code":          "duplicated-code",
-	"added-suppressions":      "added-suppression",
-	"added-dependencies":      "added-dependency",
-	"diverged-clone-siblings": "diverged-clone-sibling",
-	"test-only-branches":      "test-only-branch",
+	"circular-dependency":      "circular-dependencies",
+	"package-cycles":           "package-cycle",
+	"unused-export":            "unused-exports",
+	"unused-file":              "unused-files",
+	"unused-type":              "unused-types",
+	"unused-field":             "unused-fields",
+	"unused-method":            "unused-methods",
+	"unused-constant":          "unused-constants",
+	"unused-variable":          "unused-variables",
+	"unused-dependency":        "unused-dependencies",
+	"unresolved-import":        "unresolved-imports",
+	"boundary-violations":      "boundary-violation",
+	"duplication":              "duplicated-code",
+	"duplicate-code":           "duplicated-code",
+	"added-suppressions":       "added-suppression",
+	"added-dependencies":       "added-dependency",
+	"diverged-clone-siblings":  "diverged-clone-sibling",
+	"test-only-branches":       "test-only-branch",
 	"complexity-lines":         "complexity-file-lines",
 	"deep-imports":             "deep-import",
 	"write-only-field":         "write-only-fields",

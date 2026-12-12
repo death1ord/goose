@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -55,6 +59,8 @@ type Analysis struct {
 
 	ignoreFindingsMatcher glob.Matcher
 	compiled              bool
+	diskTestImportsOnce   bool
+	diskTestImports       map[string]bool
 }
 
 // Result is the finding set of one dead-code run.
@@ -513,7 +519,11 @@ func (r *Result) runDependencies(a *Analysis) {
 // testOnlyImport reports whether a module appears only in test files.
 func testOnlyImport(a *Analysis, req string) bool {
 	saw := false
+	hasTestFiles := false
 	for _, ff := range a.Proj.Files {
+		if ff.InTest {
+			hasTestFiles = true
+		}
 		for _, imp := range ff.Imports {
 			if !(imp.Path == req || strings.HasPrefix(imp.Path, req+"/")) {
 				continue
@@ -524,7 +534,62 @@ func testOnlyImport(a *Analysis, req string) bool {
 			}
 		}
 	}
-	return saw
+	if saw {
+		return true
+	}
+	// When loaded with Tests: false (e.g. --production), inspect *_test.go
+	// imports on disk so test-only dependencies classify accurately.
+	if !hasTestFiles && a.Opts.Production {
+		for ipath := range a.loadDiskTestImports() {
+			if ipath == req || strings.HasPrefix(ipath, req+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *Analysis) loadDiskTestImports() map[string]bool {
+	if a.diskTestImportsOnce {
+		return a.diskTestImports
+	}
+	a.diskTestImportsOnce = true
+	a.diskTestImports = map[string]bool{}
+	roots := []string{}
+	if a.Proj.Module.Dir != "" {
+		roots = append(roots, a.Proj.Module.Dir)
+	}
+	roots = append(roots, a.Proj.Module.Workspaces...)
+	fset := token.NewFileSet()
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if path != root && (name == "vendor" || name == "testdata" || name == "node_modules" ||
+					strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			f, perr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if perr != nil || f == nil {
+				return nil
+			}
+			for _, imp := range f.Imports {
+				if p, uerr := strconv.Unquote(imp.Path.Value); uerr == nil && p != "" {
+					a.diskTestImports[p] = true
+				}
+			}
+			return nil
+		})
+	}
+	return a.diskTestImports
 }
 
 func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string) {
@@ -1223,6 +1288,7 @@ func (r *Result) runGoIssues(a *Analysis) {
 		if a.Proj.SkippedFiles[ff.Rel] || a.IgnoreFindings(ff.Rel) {
 			continue
 		}
+		seenOcc := map[string]int{}
 		for _, iss := range ff.GoIssues {
 			if ff.InTest && (iss.Kind == "secret-in-code" || iss.Kind == "security-sink") {
 				continue
@@ -1238,12 +1304,21 @@ func (r *Result) runGoIssues(a *Analysis) {
 			for k, v := range iss.Extra {
 				extra[k] = v
 			}
+			occKey := iss.Kind + "\x00" + iss.Symbol
+			occ := seenOcc[occKey]
+			seenOcc[occKey] = occ + 1
+			var fp string
+			if occ > 0 {
+				fp = report.Fingerprint(iss.Kind, ff.Rel, iss.Symbol, strconv.Itoa(occ))
+			} else {
+				fp = report.Fingerprint(iss.Kind, ff.Rel, iss.Symbol)
+			}
 			r.Findings = append(r.Findings, &report.Finding{
 				Kind: iss.Kind, Rule: iss.Rule,
 				Path: ff.Rel, Line: iss.Line, Col: iss.Col,
 				Message:  iss.Message,
 				Severity: sev,
-				ID:       report.Fingerprint(iss.Kind, ff.Rel, iss.Symbol, fmt.Sprint(iss.Line)),
+				ID:       fp,
 				Extra:    extra,
 			})
 		}
@@ -1276,6 +1351,7 @@ func (r *Result) runFeatureFlags(a *Analysis) {
 		if (ff.InTest && a.Opts.Production) || a.Proj.SkippedFiles[ff.Rel] || a.IgnoreFindings(ff.Rel) {
 			continue
 		}
+		seenFlagOcc := map[string]int{}
 		for _, fc := range ff.FlagCalls {
 			matched := false
 			flagName := fc.FlagName
@@ -1306,12 +1382,16 @@ func (r *Result) runFeatureFlags(a *Analysis) {
 			if !matched {
 				continue
 			}
+			isStale := fc.Stale || matchesStaleFlag(flagName, a.Cfg.Flags.Stale)
 			rule := "feature-flags"
 			kind := "feature-flag"
-			if fc.Stale && wantStale {
+			if isStale && wantStale {
 				rule = "stale-feature-flags"
 				kind = "stale-feature-flag"
 			} else if !wantFlags && wantStale {
+				if len(a.Cfg.Flags.Stale) > 0 {
+					continue
+				}
 				rule = "stale-feature-flags"
 				kind = "stale-feature-flag"
 			}
@@ -1319,12 +1399,21 @@ func (r *Result) runFeatureFlags(a *Analysis) {
 			if sev == config.Off || a.suppressedAt(ff.Path, fc.Line, kind) {
 				continue
 			}
+			occKey := kind + "\x00" + flagName
+			occ := seenFlagOcc[occKey]
+			seenFlagOcc[occKey] = occ + 1
+			var fp string
+			if occ > 0 {
+				fp = report.Fingerprint(kind, ff.Rel, flagName, strconv.Itoa(occ))
+			} else {
+				fp = report.Fingerprint(kind, ff.Rel, flagName)
+			}
 			r.Findings = append(r.Findings, &report.Finding{
 				Kind: kind, Rule: rule,
 				Path: ff.Rel, Line: fc.Line, Col: fc.Col,
 				Message:  fmt.Sprintf("Feature flag %q checked via %s", flagName, fc.FuncName),
 				Severity: sev,
-				ID:       report.Fingerprint(kind, ff.Rel, flagName, fmt.Sprint(fc.Line)),
+				ID:       fp,
 				Extra: map[string]any{
 					"symbol": flagName,
 					"flag":   flagName,
@@ -1334,6 +1423,15 @@ func (r *Result) runFeatureFlags(a *Analysis) {
 			})
 		}
 	}
+}
+
+func matchesStaleFlag(flagName string, patterns []string) bool {
+	for _, pat := range patterns {
+		if pat != "" && (flagName == pat || config.MatchName(pat, flagName)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

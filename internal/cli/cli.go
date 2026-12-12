@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -265,6 +266,7 @@ func emit(f *Flags, doc *report.Doc, root string, machineExitsClean bool) int {
 	}
 	text := doc.Render(opts)
 	writeOutput(f, text)
+	writeSarifSidecar(f, doc, root)
 	gateLine := doc.GateSummaryLine()
 	if gateLine != "" && !f.Quiet && f.Format != "json" {
 		fmt.Fprintln(os.Stderr, gateLine)
@@ -291,6 +293,22 @@ func writeOutput(f *Flags, text string) {
 	os.Stdout.WriteString(text)
 	if !strings.HasSuffix(text, "\n") {
 		os.Stdout.WriteString("\n")
+	}
+}
+
+func writeSarifSidecar(f *Flags, doc *report.Doc, root string) {
+	if f.SarifFile == "" || doc == nil {
+		return
+	}
+	opts := renderOptions(f, root)
+	opts.Format = "sarif"
+	sarifText := doc.SARIF(opts)
+	if err := os.WriteFile(f.SarifFile, []byte(sarifText), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "goose: cannot write SARIF file %s: %v\n", f.SarifFile, err)
+		os.Exit(2)
+	}
+	if !f.Quiet {
+		fmt.Fprintf(os.Stderr, "SARIF report written to %s\n", f.SarifFile)
 	}
 }
 
@@ -607,6 +625,7 @@ func runDupes(ctx context.Context, f *Flags) int {
 	}
 	doc := res.Doc(threshold, f.FailOnIssues, opts.Fragments, elapsedMS)
 	doc.ElapsedMS = elapsedMS
+	writeSarifSidecar(f, doc, cfg.Root)
 	if st != nil {
 		doc.Envelope["baseline_staleness"] = st
 	}
@@ -810,6 +829,22 @@ func runFix(ctx context.Context, f *Flags) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
+	}
+	if !dryRun && !f.BoolExtra["--force"] {
+		if repo := gitx.Open(cfg.Root); repo.Inside && repo.HasUncommittedChanges() {
+			msg := "working tree has uncommitted changes; commit or stash them first, or pass --force to rewrite anyway."
+			if f.Format == "json" {
+				writeOutput(f, report.ErrorJSONWith(map[string]any{
+					"kind": "error", "message": msg,
+					"code":      "GOOSE_FIX_DIRTY_WORKTREE",
+					"help":      "Commit or stash your changes, or re-run with --force.",
+					"exit_code": 2,
+				}))
+			} else {
+				fmt.Fprintln(os.Stderr, "goose: "+msg)
+			}
+			return 2
+		}
 	}
 	doc := ec.DeadCode(deadcode.Options{
 		Production:          cfg.ProdFor("dead-code") || f.Production,
@@ -1339,6 +1374,10 @@ func runHealth(ctx context.Context, f *Flags) int {
 		TableCap: top,
 	}
 
+	if f.SarifFile != "" {
+		writeSarifSidecar(f, report.HealthDoc(view), cfg.Root)
+	}
+
 	switch f.Format {
 	case "json":
 		if own != nil {
@@ -1640,22 +1679,35 @@ func runAnalysis(ctx context.Context, f *Flags, kind string) int {
 		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
 	}
-	doc := ec.DeadCode(deadcode.Options{
-		Production:          cfg.ProdFor("dead-code") || f.Production,
-		IncludeEntryExports: f.IncludeEntryExports || cfg.IncludeEntryExports,
-		ShowCascade:         f.ShowCascade || cfg.ShowCascade,
-	})
 	// --trace short-circuits the report.
 	if target := f.Extra["--trace"]; target != "" {
 		fmt.Print(ec.Traced(target))
 		return 0
 	}
+	isFullSuite := f.All || kind == "combined" || kind == "all"
+	var doc *report.Doc
+	if !isFullSuite || shouldIncludeEngine(f, "dead-code") {
+		doc = ec.DeadCode(deadcode.Options{
+			Production:          cfg.ProdFor("dead-code") || f.Production,
+			IncludeEntryExports: f.IncludeEntryExports || cfg.IncludeEntryExports,
+			ShowCascade:         f.ShowCascade || cfg.ShowCascade,
+		})
+	} else {
+		doc = report.NewDoc(kind)
+		doc.Summary = map[string]any{
+			"files_analyzed":    len(ec.Proj.Files),
+			"packages_analyzed": len(ec.Graph.Packages),
+			"total_issues":      0,
+		}
+	}
 	// fallow's dead-code still carries the structure findings until the next
 	// major version; merge them before scoping and baselining.
-	if code := mergeArchitecture(f, ec, cfg, doc); code != 0 {
-		return code
+	if !isFullSuite || shouldIncludeEngine(f, "architecture") {
+		if code := mergeArchitecture(f, ec, cfg, doc); code != 0 {
+			return code
+		}
 	}
-	if f.All || kind == "combined" || kind == "all" {
+	if isFullSuite {
 		mergeHealthAndDupes(f, ec, cfg, doc)
 	}
 	categoryFlags := []string{
@@ -1710,7 +1762,9 @@ func runAnalysis(ctx context.Context, f *Flags, kind string) int {
 	if err := scopeFilter(f, ec, doc); err != nil {
 		return usage(err)
 	}
-	applyArchitectureOnlySkip(f, doc)
+	if !isFullSuite {
+		applyArchitectureOnlySkip(f, doc)
+	}
 	baselinePass(f, doc, cfg.Root)
 	own, err := buildOwnership(f, ec, cfg)
 	if err != nil {
@@ -1853,12 +1907,26 @@ func scopeFilter(f *Flags, ec *engine.Context, doc *report.Doc) error {
 	}
 	var kept []*report.Finding
 	for _, x := range doc.Findings {
-		if keep(x.Path) {
+		if keep(x.Path) || cloneGroupMatchesScope(x, keep) {
 			kept = append(kept, x)
 		}
 	}
 	doc.Findings = kept
 	return nil
+}
+
+func cloneGroupMatchesScope(x *report.Finding, keep func(string) bool) bool {
+	if x.Kind != "clone-group" || x.Extra == nil {
+		return false
+	}
+	if files, ok := x.Extra["files"].([]string); ok {
+		for _, p := range files {
+			if keep(p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func workspaceMatch(ec *engine.Context, patterns []string, path string) bool {
@@ -2033,6 +2101,10 @@ var explanations = map[string]string{
 	"feature-flag":            "A feature flag check via SDK call or environment variable prefix was\ndetected.",
 	"stale-feature-flag":      "A feature flag check matches a stale feature flag configuration.",
 	"diverged-clone-sibling":  "One instance of a duplicated code block was modified in the diff\nwhile its clone sibling was left untouched.",
+	"added-suppression":       "A new goose-ignore suppression comment was introduced in the diff.",
+	"weakened-tests":          "A test file added a Skip call or removed test assertions in the diff.",
+	"test-only-branch":        "Production code introduced a runtime branch conditioned on running under go test.",
+	"added-dependency":        "A new direct module dependency was added to go.mod in the diff.",
 }
 
 func runExplain(ctx context.Context, f *Flags) int {
@@ -2045,6 +2117,7 @@ func runExplain(ctx context.Context, f *Flags) int {
 		for k := range explanations {
 			names = append(names, k)
 		}
+		sort.Strings(names)
 		fmt.Println(strings.Join(names, "\n"))
 		return 0
 	}

@@ -168,15 +168,15 @@ func LoadRulePacks(cfg *config.Config) ([]*RulePack, error) {
 			}
 		}
 		if found == "" {
-			return nil, fmt.Errorf("goose: rule pack %q not found", src)
+			return nil, fmt.Errorf("rule pack %q not found", src)
 		}
 		data, err := os.ReadFile(found)
 		if err != nil {
-			return nil, fmt.Errorf("goose: cannot read rule pack %s: %w", found, err)
+			return nil, fmt.Errorf("cannot read rule pack %s: %w", found, err)
 		}
 		raw, err := config.ParseJSONC(string(data))
 		if err != nil {
-			return nil, fmt.Errorf("goose: invalid rule pack %s: %w", found, err)
+			return nil, fmt.Errorf("invalid rule pack %s: %w", found, err)
 		}
 		delete(raw, "$schema")
 		delete(raw, "documentation")
@@ -187,12 +187,12 @@ func LoadRulePacks(cfg *config.Config) ([]*RulePack, error) {
 		pack := &RulePack{}
 		decErr := json.Unmarshal(merged, pack)
 		if decErr != nil {
-			return nil, fmt.Errorf("goose: invalid rule pack %s: %w", found, decErr)
+			return nil, fmt.Errorf("invalid rule pack %s: %w", found, decErr)
 		}
 		pack.source = found
 		// Unknown fields fail the run: decode strictly by comparing keys.
 		if bad := unknownPackKeys(raw); bad != "" {
-			return nil, fmt.Errorf("goose: invalid rule pack %s: unknown field %q", found, bad)
+			return nil, fmt.Errorf("invalid rule pack %s: unknown field %q", found, bad)
 		}
 		if pack.Name == "" {
 			pack.Name = strings.TrimSuffix(filepath.Base(found), filepath.Ext(found))
@@ -200,10 +200,10 @@ func LoadRulePacks(cfg *config.Config) ([]*RulePack, error) {
 		for i := range pack.Rules {
 			rl := &pack.Rules[i]
 			if rl.ID == "" {
-				return nil, fmt.Errorf("goose: rule pack %s: rule %d has no id", found, i)
+				return nil, fmt.Errorf("rule pack %s: rule %d has no id", found, i)
 			}
 			if err := rl.validate(pack.Name); err != nil {
-				return nil, fmt.Errorf("goose: %w", err)
+				return nil, err
 			}
 			rl.compile()
 		}

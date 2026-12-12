@@ -298,3 +298,27 @@ func Available() bool {
 	_, err := exec.LookPath("git")
 	return err == nil
 }
+
+// HasUncommittedChanges reports whether the working tree or index has staged,
+// unstaged, or untracked changes.
+func (r Repo) HasUncommittedChanges() bool {
+	if !r.Inside {
+		return false
+	}
+	out, err := run(r.Root, "status", "--porcelain=v1", "--untracked-files=normal")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(out) != ""
+}
+
+// DiffUnified returns the unified diff (zero context lines) against mergeBase
+// for the working tree (including staged and unstaged changes).
+func (r Repo) DiffUnified(mergeBase string, paths ...string) (string, error) {
+	if !r.Inside {
+		return "", errors.New("not-a-repository")
+	}
+	args := []string{"diff", "--unified=0", "--no-color", mergeBase, "--"}
+	args = append(args, paths...)
+	return run(r.Root, args...)
+}

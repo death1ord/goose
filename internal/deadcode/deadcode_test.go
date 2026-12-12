@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"goose/internal/config"
@@ -750,5 +751,138 @@ func main() {
 		if gotKinds[wantKind] == 0 {
 			t.Errorf("expected finding of kind %q, got counts: %v", wantKind, gotKinds)
 		}
+	}
+}
+
+func TestConditionalNilErrStaleFlagsAndLineFreeIDs(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("deps/td/go.mod", "module example.com/td\n\ngo 1.24\n")
+	write("deps/td/td.go", "package td\n\nfunc Check() {}\n")
+	write("go.mod", "module example.com/reg\n\ngo 1.24\n\nrequire example.com/td v0.0.0\n\nreplace example.com/td => ./deps/td\n")
+	src := `package main
+
+import (
+	"context"
+	"os"
+)
+
+type customErr struct{}
+
+func (e *customErr) Error() string { return "err" }
+
+func badConditionalNil(flag bool) error {
+	var p *customErr
+	if flag {
+		p = &customErr{}
+	}
+	return p
+}
+
+func goodGuardedNil(flag bool) error {
+	var p *customErr
+	if flag {
+		p = &customErr{}
+	}
+	if p == nil {
+		return nil
+	}
+	return p
+}
+
+func leakCtx(parent context.Context) context.Context {
+	ctx, _ := context.WithCancel(parent)
+	return ctx
+}
+
+func IsEnabled(name string) bool { return name != "" }
+
+func main() {
+	_ = badConditionalNil(true)
+	_ = goodGuardedNil(true)
+	_ = leakCtx(context.Background())
+	_ = os.Getenv("FEATURE_LIVE")
+	_ = IsEnabled("legacy_checkout")
+}
+`
+	write("main.go", src)
+	write("main_test.go", "package main\n\nimport (\n\t\"testing\"\n\t\"example.com/td\"\n)\n\nfunc TestDep(t *testing.T) { td.Check() }\n")
+
+	cfg := config.Defaults()
+	cfg.Root = dir
+	cfg.Rules["feature-flags"] = string(config.Warn)
+	cfg.Rules["stale-feature-flags"] = string(config.Warn)
+	cfg.Flags.Stale = []string{"legacy_*"}
+
+	runOnce := func(tests bool) *Result {
+		ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: tests})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proj := facts.Build(ld)
+		g := graph.Build(proj)
+		return Run(&Analysis{Proj: proj, Graph: g, Cfg: cfg, Opts: Options{Production: !tests}})
+	}
+
+	res1 := runOnce(true)
+	var nilErrs, staleFlags, liveFlags []string
+	var leakID1 string
+	for _, f := range res1.Findings {
+		switch f.Kind {
+		case "nil-error-interface":
+			nilErrs = append(nilErrs, f.Extra["symbol"].(string))
+		case "stale-feature-flag":
+			staleFlags = append(staleFlags, f.Extra["flag"].(string))
+		case "feature-flag":
+			liveFlags = append(liveFlags, f.Extra["flag"].(string))
+		case "context-leak":
+			leakID1 = f.ID
+		}
+	}
+	if len(nilErrs) != 1 || nilErrs[0] != "badConditionalNil" {
+		t.Errorf("expected only badConditionalNil for nil-error-interface, got %v", nilErrs)
+	}
+	if len(staleFlags) != 1 || staleFlags[0] != "legacy_checkout" {
+		t.Errorf("expected stale-feature-flag legacy_checkout, got %v", staleFlags)
+	}
+	if len(liveFlags) != 1 || liveFlags[0] != "FEATURE_LIVE" {
+		t.Errorf("expected live feature-flag FEATURE_LIVE, got %v", liveFlags)
+	}
+
+	// Shift lines by +5 and verify context-leak finding_id remains identical.
+	write("main.go", strings.Replace(src, "package main\n", "package main\n\n\n\n\n\n", 1))
+	res2 := runOnce(true)
+	var leakID2 string
+	for _, f := range res2.Findings {
+		if f.Kind == "context-leak" {
+			leakID2 = f.ID
+		}
+	}
+	if leakID1 == "" || leakID1 != leakID2 {
+		t.Errorf("expected line-free context-leak finding_id to survive line shift: %q vs %q", leakID1, leakID2)
+	}
+
+	// Production mode (Tests: false) must still classify test-only dep as unused-test-dependency.
+	resProd := runOnce(false)
+	foundTestDep := false
+	for _, f := range resProd.Findings {
+		if f.Kind == "unused-test-dependency" && f.Extra["package_name"] == "example.com/td" {
+			foundTestDep = true
+		}
+		if f.Kind == "unused-dependency" && f.Extra["package_name"] == "example.com/td" {
+			t.Errorf("test-only dependency misclassified as unused-dependency under --production")
+		}
+	}
+	if !foundTestDep {
+		t.Errorf("expected unused-test-dependency for example.com/td under production mode")
 	}
 }

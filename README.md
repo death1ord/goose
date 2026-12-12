@@ -57,9 +57,13 @@ github-annotations  github-summary  pr-comment-github  pr-comment-gitlab
 review-github  review-gitlab  badge
 ```
 
-`--format json` emits a typed envelope with `findings`, stable
-`finding_id`s (line-free, so they survive edits), `effective_severity`,
+`--format json` emits a typed envelope with per-category finding arrays
+(e.g. `unused-exports`, `unused-fields`, `context-leaks`, `boundary-violations`),
+stable line-free `finding_id`s (so they survive edits), `effective_severity`,
 per-finding `actions`, `gate_outcomes`, `summary`, and `next_steps`.
+Machine formats (`json`, `sarif`, `codeclimate`, `gitlab-codequality`, etc.)
+exit `0` by default on `dead-code`/`architecture`/`dupes` so pipelines can parse
+them without failing; pass `--fail-on-issues` or `--ci` to enforce exit `1`.
 
 ## Scoping & grouping
 

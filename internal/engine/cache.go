@@ -766,4 +766,3 @@ func pruneCacheDir(cacheDir string, maxBytes int64, maxAgeDays *int) {
 		}
 	}
 }
-

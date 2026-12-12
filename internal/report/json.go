@@ -126,6 +126,11 @@ func (d *Doc) JSON(o Options) string {
 	root["total_issues"] = total
 	for _, sec := range d.orderedSections() {
 		key := Plural(sec.Kind)
+		if d.Kind == "dupes" && key == "clone-groups" {
+			if _, has := root["clone_groups"]; has {
+				continue
+			}
+		}
 		items := make([]any, 0, len(sec.Findings))
 		for _, f := range sec.Findings {
 			items = append(items, findingJSONObject(f, o))

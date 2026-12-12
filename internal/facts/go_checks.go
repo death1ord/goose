@@ -592,100 +592,236 @@ func (b *builder) checkNilErrorInterface(fn *ast.FuncDecl, fnName string, ff *Fi
 		return
 	}
 
-	// Find local variables of concrete pointer type (*T) that are initialized to nil
-	// and never assigned a non-nil value or have their address taken.
-	nilPtrVars := map[types.Object]bool{}
-	nonNilVars := map[types.Object]bool{}
-
+	// Flow-sensitive check for concrete pointer variables (*T) that may still be
+	// nil when returned as an interface (e.g. error), including conditional
+	// assignments inside if/switch/for without a nil guard before return.
+	addrTaken := map[types.Object]bool{}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.ValueSpec:
-			for i, name := range x.Names {
-				obj := info.Defs[name]
-				if obj == nil {
-					continue
-				}
-				if _, isPtr := types.Unalias(obj.Type()).(*types.Pointer); !isPtr {
-					continue
-				}
-				if len(x.Values) == 0 {
-					nilPtrVars[obj] = true
-				} else if i < len(x.Values) && isNilExpr(x.Values[i], info) {
-					nilPtrVars[obj] = true
-				} else {
-					nonNilVars[obj] = true
-				}
-			}
-		case *ast.AssignStmt:
-			if len(x.Lhs) == len(x.Rhs) {
-				for i, lhs := range x.Lhs {
-					id, ok := lhs.(*ast.Ident)
-					if !ok {
-						continue
-					}
-					obj := info.Defs[id]
-					if obj == nil {
-						obj = info.Uses[id]
-					}
-					if obj == nil {
-						continue
-					}
-					if _, isPtr := types.Unalias(obj.Type()).(*types.Pointer); !isPtr {
-						continue
-					}
-					if isNilExpr(x.Rhs[i], info) && !nonNilVars[obj] {
-						nilPtrVars[obj] = true
-					} else {
-						nonNilVars[obj] = true
-					}
-				}
-			} else {
-				for _, lhs := range x.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok {
-						if obj := info.Defs[id]; obj != nil {
-							nonNilVars[obj] = true
-						}
-						if obj := info.Uses[id]; obj != nil {
-							nonNilVars[obj] = true
-						}
-					}
-				}
-			}
-		case *ast.UnaryExpr:
-			if x.Op == token.AND {
-				if id, ok := x.X.(*ast.Ident); ok {
-					if obj := info.Uses[id]; obj != nil {
-						nonNilVars[obj] = true
-					}
+		if x, ok := n.(*ast.UnaryExpr); ok && x.Op == token.AND {
+			if id, ok := x.X.(*ast.Ident); ok {
+				if obj := info.Uses[id]; obj != nil {
+					addrTaken[obj] = true
 				}
 			}
 		}
 		return true
 	})
 
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		ret, ok := n.(*ast.ReturnStmt)
-		if !ok || len(ret.Results) != len(resultTypes) {
-			return true
+	mayBeNil := map[types.Object]bool{}
+	walkNilErrStmts(fn.Body.List, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset)
+}
+
+func cloneObjSet(in map[types.Object]bool) map[types.Object]bool {
+	out := make(map[types.Object]bool, len(in))
+	for k, v := range in {
+		if v {
+			out[k] = true
 		}
-		for i, res := range ret.Results {
-			if resultTypes[i] == nil || !types.IsInterface(resultTypes[i]) {
+	}
+	return out
+}
+
+func walkNilErrStmts(stmts []ast.Stmt, mayBeNil, addrTaken map[types.Object]bool, resultTypes []types.Type, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) bool {
+	terminated := false
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *ast.DeclStmt:
+			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						obj := info.Defs[name]
+						if obj == nil || addrTaken[obj] {
+							continue
+						}
+						if _, isPtr := types.Unalias(obj.Type()).(*types.Pointer); !isPtr {
+							continue
+						}
+						if len(vs.Values) == 0 || (i < len(vs.Values) && isNilExpr(vs.Values[i], info)) {
+							mayBeNil[obj] = true
+						} else {
+							delete(mayBeNil, obj)
+						}
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			applyNilErrAssign(s, mayBeNil, addrTaken, info)
+		case *ast.ReturnStmt:
+			checkNilErrReturn(s, mayBeNil, resultTypes, fnName, ff, info, fset)
+			terminated = true
+		case *ast.IfStmt:
+			if s.Init != nil {
+				if as, ok := s.Init.(*ast.AssignStmt); ok {
+					applyNilErrAssign(as, mayBeNil, addrTaken, info)
+				}
+			}
+			bodyState := cloneObjSet(mayBeNil)
+			elseState := cloneObjSet(mayBeNil)
+			if cmpObj, cmpOp := nilCompareExpr(s.Cond, info); cmpObj != nil {
+				if cmpOp == token.NEQ {
+					delete(bodyState, cmpObj)
+				} else if cmpOp == token.EQL {
+					delete(elseState, cmpObj)
+				}
+			}
+			bodyTerm := walkNilErrStmts(s.Body.List, bodyState, addrTaken, resultTypes, fnName, ff, info, fset)
+			elseTerm := false
+			if s.Else != nil {
+				switch el := s.Else.(type) {
+				case *ast.BlockStmt:
+					elseTerm = walkNilErrStmts(el.List, elseState, addrTaken, resultTypes, fnName, ff, info, fset)
+				case *ast.IfStmt:
+					elseTerm = walkNilErrStmts([]ast.Stmt{el}, elseState, addrTaken, resultTypes, fnName, ff, info, fset)
+				}
+			}
+			if bodyTerm && elseTerm {
+				terminated = true
+			} else if bodyTerm {
+				// Only elseState (fallthrough after returning `if p == nil`) continues.
+				for k := range mayBeNil {
+					if !elseState[k] {
+						delete(mayBeNil, k)
+					}
+				}
+			} else if elseTerm {
+				for k := range mayBeNil {
+					if !bodyState[k] {
+						delete(mayBeNil, k)
+					}
+				}
+			} else if s.Else != nil {
+				for k := range mayBeNil {
+					if !bodyState[k] && !elseState[k] {
+						delete(mayBeNil, k)
+					}
+				}
+			}
+		case *ast.BlockStmt:
+			if walkNilErrStmts(s.List, mayBeNil, addrTaken, resultTypes, fnName, ff, info, fset) {
+				terminated = true
+			}
+		case *ast.ForStmt:
+			walkNilErrStmts(s.Body.List, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+		case *ast.RangeStmt:
+			walkNilErrStmts(s.Body.List, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+		case *ast.SwitchStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CaseClause); ok {
+						walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+					}
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CaseClause); ok {
+						walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+					}
+				}
+			}
+		case *ast.SelectStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CommClause); ok {
+						walkNilErrStmts(cl.Body, cloneObjSet(mayBeNil), addrTaken, resultTypes, fnName, ff, info, fset)
+					}
+				}
+			}
+		}
+	}
+	return terminated
+}
+
+func applyNilErrAssign(s *ast.AssignStmt, mayBeNil, addrTaken map[types.Object]bool, info *types.Info) {
+	if len(s.Lhs) == len(s.Rhs) {
+		for i, lhs := range s.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok {
 				continue
 			}
-			if id, ok := res.(*ast.Ident); ok {
-				obj := info.Uses[id]
-				if obj != nil && nilPtrVars[obj] && !nonNilVars[obj] {
-					pos := fset.Position(id.Pos())
+			obj := info.Defs[id]
+			if obj == nil {
+				obj = info.Uses[id]
+			}
+			if obj == nil || addrTaken[obj] {
+				continue
+			}
+			if _, isPtr := types.Unalias(obj.Type()).(*types.Pointer); !isPtr {
+				continue
+			}
+			if isNilExpr(s.Rhs[i], info) {
+				mayBeNil[obj] = true
+			} else {
+				delete(mayBeNil, obj)
+			}
+		}
+		return
+	}
+	for _, lhs := range s.Lhs {
+		if id, ok := lhs.(*ast.Ident); ok {
+			if obj := info.Defs[id]; obj != nil {
+				delete(mayBeNil, obj)
+			}
+			if obj := info.Uses[id]; obj != nil {
+				delete(mayBeNil, obj)
+			}
+		}
+	}
+}
+
+func checkNilErrReturn(ret *ast.ReturnStmt, mayBeNil map[types.Object]bool, resultTypes []types.Type, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	if len(ret.Results) != len(resultTypes) {
+		return
+	}
+	for i, res := range ret.Results {
+		if resultTypes[i] == nil || !types.IsInterface(resultTypes[i]) {
+			continue
+		}
+		if id, ok := res.(*ast.Ident); ok {
+			obj := info.Uses[id]
+			if obj != nil && mayBeNil[obj] {
+				pos := fset.Position(id.Pos())
+				ff.GoIssues = append(ff.GoIssues, GoIssue{
+					Kind: "nil-error-interface", Rule: "nil-error-interface", Symbol: fnName,
+					Line: pos.Line, Col: pos.Column - 1,
+					Message: fmt.Sprintf("Returning typed nil pointer %q (%s) as interface %s creates a non-nil interface value", id.Name, obj.Type().String(), resultTypes[i].String()),
+				})
+			}
+			continue
+		}
+		// Direct typed-nil conversion: return (*MyErr)(nil)
+		if call, ok := res.(*ast.CallExpr); ok && len(call.Args) == 1 && isNilExpr(call.Args[0], info) {
+			if t := info.TypeOf(call); t != nil {
+				if _, isPtr := types.Unalias(t).(*types.Pointer); isPtr {
+					pos := fset.Position(call.Pos())
 					ff.GoIssues = append(ff.GoIssues, GoIssue{
 						Kind: "nil-error-interface", Rule: "nil-error-interface", Symbol: fnName,
 						Line: pos.Line, Col: pos.Column - 1,
-						Message: fmt.Sprintf("Returning typed nil pointer %q (%s) as interface %s creates a non-nil interface value", id.Name, obj.Type().String(), resultTypes[i].String()),
+						Message: fmt.Sprintf("Returning typed nil pointer (%s) as interface %s creates a non-nil interface value", t.String(), resultTypes[i].String()),
 					})
 				}
 			}
 		}
-		return true
-	})
+	}
+}
+
+func nilCompareExpr(cond ast.Expr, info *types.Info) (types.Object, token.Token) {
+	bin, ok := cond.(*ast.BinaryExpr)
+	if !ok || (bin.Op != token.EQL && bin.Op != token.NEQ) {
+		return nil, token.ILLEGAL
+	}
+	if id, ok := bin.X.(*ast.Ident); ok && isNilExpr(bin.Y, info) {
+		return info.Uses[id], bin.Op
+	}
+	if id, ok := bin.Y.(*ast.Ident); ok && isNilExpr(bin.X, info) {
+		return info.Uses[id], bin.Op
+	}
+	return nil, token.ILLEGAL
 }
 
 func isNilExpr(expr ast.Expr, info *types.Info) bool {

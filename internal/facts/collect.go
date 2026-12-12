@@ -550,11 +550,14 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 	selfPkgPath := e.Pkg.PkgPath
 	writeOnly := collectWriteOnlyIdents(e.Syntax)
 	for ident, obj := range info.Uses {
+		pos := b.ld.Fset.Position(ident.Pos())
+		if pos.Filename != e.Path {
+			continue
+		}
 		key, ok := b.resolveObjKey(obj)
 		if !ok || key == "" {
 			continue
 		}
-		pos := b.ld.Fset.Position(ident.Pos())
 		kind := "ident"
 		switch o := obj.(type) {
 		case *types.Var:
@@ -578,6 +581,10 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 	// Field promotion through embedding: the intermediate embedded field is
 	// used even though it never appears as an identifier.
 	for expr, sel := range info.Selections {
+		pos := b.ld.Fset.Position(expr.Pos())
+		if pos.Filename != e.Path {
+			continue
+		}
 		base := structOf(info.Types[expr].Type)
 		if base == nil {
 			continue
@@ -586,7 +593,6 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 		for i := 0; i+1 < len(idx); i++ {
 			fld := base.Field(idx[i])
 			if key, ok := b.resolveObjKey(fld); ok {
-				pos := b.ld.Fset.Position(expr.Pos())
 				b.recordUse(UseSite{
 					Key: key, File: pos.Filename, PkgPath: selfPkgPath, Line: pos.Line,
 					Kind: "embed", FromTest: e.InTest, SelfPackage: key.Pkg() == selfPkgPath,

@@ -243,7 +243,7 @@ var tailNouns = map[string]string{
 	"package-cycle": "package cycle", "boundary-violation": "boundary violation",
 	"policy-violation": "policy violation", "stale-suppression": "stale suppression",
 	"missing-suppression-reason": "suppression without a reason",
-	"write-only-field": "write-only field", "write-only-variable": "write-only variable",
+	"write-only-field":           "write-only field", "write-only-variable": "write-only variable",
 	"can-be-unexported": "over-exported symbol", "unused-interface-method": "unused interface method",
 	"unused-parameter": "unused parameter", "unused-receiver": "unused receiver",
 	"struct-padding": "padded struct", "nil-error-interface": "typed-nil return",

@@ -105,6 +105,25 @@ func TestGoWorkWithoutRootModAndFlags(t *testing.T) {
 		t.Errorf("expected unrelated module extra.go to be skipped outside go.work")
 	}
 
+	// Verify full go/packages loader.Load works in rootless go.work without a root go.mod.
+	t.Setenv("GOFLAGS", "")
+	ldFull, err := loader.Load(context.Background(), loader.Options{Dir: ws, Tests: false})
+	if err != nil {
+		t.Fatalf("loader.Load on rootless go.work failed: %v", err)
+	}
+	var fullA, fullB bool
+	for path := range ldFull.Files {
+		switch filepath.Base(path) {
+		case "a.go":
+			fullA = true
+		case "b.go":
+			fullB = true
+		}
+	}
+	if !fullA || !fullB {
+		t.Errorf("loader.Load on rootless go.work missing files: a=%v b=%v", fullA, fullB)
+	}
+
 	t.Setenv("GOWORK", "off")
 	mOff, err := loader.FindModule(filepath.Join(ws, "a"))
 	if err != nil {
