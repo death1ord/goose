@@ -467,9 +467,20 @@ func collapseBlanks(lines []string) []string {
 	return append(out, "") // trailing newline
 }
 
-// buildModule runs go build ./... in the module root.
+// buildModule runs go build in the module root (or across all go.work member
+// modules when running in a rootless go.work workspace).
 func buildModule(root string) (int, string, error) {
-	cmd := exec.Command("go", "build", "./...")
+	args := []string{"build"}
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		if workArgs := workspaceBuildPatterns(root); len(workArgs) > 0 {
+			args = append(args, workArgs...)
+		} else {
+			args = append(args, "./...")
+		}
+	} else {
+		args = append(args, "./...")
+	}
+	cmd := exec.Command("go", args...)
 	cmd.Dir = root
 	var buf strings.Builder
 	cmd.Stdout = &buf
@@ -480,6 +491,30 @@ func buildModule(root string) (int, string, error) {
 		code = ee.ExitCode()
 	}
 	return code, buf.String(), err
+}
+
+func workspaceBuildPatterns(root string) []string {
+	workPath := filepath.Join(root, "go.work")
+	data, err := os.ReadFile(workPath)
+	if err != nil {
+		return nil
+	}
+	wf, err := modfile.ParseWork(workPath, data, nil)
+	if err != nil || wf == nil {
+		return nil
+	}
+	var pats []string
+	for _, u := range wf.Use {
+		clean := filepath.ToSlash(filepath.Clean(u.Path))
+		if clean == "." || clean == "" {
+			pats = append(pats, "./...")
+		} else if strings.HasPrefix(clean, "./") || strings.HasPrefix(clean, "../") {
+			pats = append(pats, clean+"/...")
+		} else {
+			pats = append(pats, "./"+clean+"/...")
+		}
+	}
+	return pats
 }
 
 // removeRequires drops the named modules from require blocks (and matching

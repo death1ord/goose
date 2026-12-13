@@ -280,3 +280,36 @@ func main() {
 		t.Errorf("multi-identifier var should be skipped and preserved intact:\n%s", s)
 	}
 }
+
+func TestApplyInRootlessGoWork(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("go.work", "go 1.24\n\nuse (\n\t./modA\n\t./modB\n)\n")
+	mustWrite("modA/go.mod", "module example.com/fa\n\ngo 1.24\n\nrequire example.com/fb v0.0.0\nreplace example.com/fb => ../modB\n")
+	mustWrite("modB/go.mod", "module example.com/fb\n\ngo 1.24\n")
+	mustWrite("modA/main.go", "package main\nimport \"example.com/fb\"\nfunc main() { _ = fb.Live() }\n")
+	mustWrite("modB/b.go", "package fb\nfunc Live() int { return 1 }\nfunc DeadInModB() int { return 2 }\n")
+
+	plan := Build(dir, []*report.Finding{{
+		Kind: "unused-export", Path: "modB/b.go", Line: 3,
+		Extra:   map[string]any{"symbol": "DeadInModB"},
+		Actions: []report.Action{{Type: "remove-dead-code", AutoFixable: true}},
+	}})
+	res := plan.Apply(dir)
+	if !res.BuildOK || res.RolledBack {
+		t.Fatalf("expected rootless go.work fix to build cleanly, got buildOK=%v rolledBack=%v err=%s", res.BuildOK, res.RolledBack, res.BuildErr)
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, "modB", "b.go"))
+	if containsStr(string(after), "DeadInModB") {
+		t.Errorf("DeadInModB should have been removed:\n%s", string(after))
+	}
+}

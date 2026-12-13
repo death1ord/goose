@@ -30,7 +30,9 @@ func TestAlgorithmicAndDataStructureOptimizationChecks(t *testing.T) {
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"reflect"
@@ -176,6 +178,16 @@ func BadPrepend(xs []int) []int {
 	return out
 }
 
+type SliceHolder struct {
+	Items []int
+}
+
+func BadPrependFieldInLoop(h *SliceHolder, xs []int) {
+	for _, x := range xs {
+		h.Items = append([]int{x}, h.Items...)
+	}
+}
+
 // 3. slice-queue-shift (O(N^2) shift, copy shift, backing-array leak, ptr drain vs zeroed pop)
 func BadQueue(q []int) int {
 	total := 0
@@ -241,6 +253,12 @@ func BadSortInLoop(items []string, n int) {
 	}
 }
 
+func BadSortFieldInLoop(h *SliceHolder, n int) {
+	for i := 0; i < n; i++ {
+		sort.Ints(h.Items)
+	}
+}
+
 // 5. sort-for-extremum
 func BadSortForMin(vals []int) int {
 	slices.Sort(vals)
@@ -252,6 +270,14 @@ func BadStringConcat(parts []string) string {
 	s := ""
 	for _, p := range parts {
 		s += p
+	}
+	return s
+}
+
+func BadRightHandStringConcat(parts []string) string {
+	s := ""
+	for _, p := range parts {
+		s = p + s
 	}
 	return s
 }
@@ -364,6 +390,14 @@ func BadRangeValCopy(items []BigStruct) int64 {
 	return total
 }
 
+func BadMapRangeValCopy(m map[string]BigStruct) int64 {
+	var total int64
+	for _, it := range m {
+		total += it.Data[0]
+	}
+	return total
+}
+
 // 12. lock-held-across-io + good lock
 func BadLockIO(mu *sync.Mutex, url string) {
 	mu.Lock()
@@ -395,6 +429,29 @@ func GoodEarlyUnlockBeforeIO(mu *sync.Mutex, url string, cond bool) {
 		mu.Lock()
 		return
 	}
+}
+
+func GoodBothBranchesUnlockBeforeIO(mu *sync.Mutex, url string, cond bool) {
+	mu.Lock()
+	if cond {
+		mu.Unlock()
+	} else {
+		mu.Unlock()
+	}
+	_, _ = http.Get(url)
+}
+
+func BadNestedTwoMutexesIO(mu1, mu2 *sync.Mutex, url string) {
+	mu1.Lock()
+	mu2.Lock()
+	mu2.Unlock()
+	_, _ = http.Get(url)
+	mu1.Unlock()
+}
+
+func BadIndirectSQLSprintf(db *sql.DB, id string) {
+	q := fmt.Sprintf("SELECT * FROM users WHERE id = %s", id)
+	_, _ = db.Query(q)
 }
 
 func BadHTTPStatusCodeReturn(url string) int {
@@ -430,9 +487,18 @@ func GoodBoundedGo(xs []int) {
 	}
 }
 
-// 14. reflect-equal-comparable
+// 14. reflect-equal-comparable (must NOT flag pointers or structs with pointer fields!)
 func BadReflectEqual(a, b SmallItem, sa, sb []int) bool {
 	return reflect.DeepEqual(a, b) && reflect.DeepEqual(sa, sb)
+}
+
+type StructWithPtr struct {
+	ID  int
+	Ref *SmallItem
+}
+
+func GoodReflectEqualPointers(p1, p2 *SmallItem, s1, s2 StructWithPtr, ps1, ps2 []*SmallItem) bool {
+	return reflect.DeepEqual(p1, p2) && reflect.DeepEqual(s1, s2) && reflect.DeepEqual(ps1, ps2)
 }
 
 // 15. exponential-recursion
@@ -512,6 +578,16 @@ func main() {
 	_ = BadMixedIndexRangeSearch([]string{"a"}, []string{"a"})
 	_ = BadContainsFuncInLoop([]string{"a"}, []string{"a"})
 	_ = BadPrepend([]int{1, 2})
+	sh := &SliceHolder{Items: []int{2, 1}}
+	BadPrependFieldInLoop(sh, []int{1})
+	BadSortFieldInLoop(sh, 2)
+	_ = BadRightHandStringConcat([]string{"a", "b"})
+	_ = BadMapRangeValCopy(map[string]BigStruct{"a": {}})
+	var mu2 sync.Mutex
+	GoodBothBranchesUnlockBeforeIO(&mu2, "http://example.com", true)
+	BadNestedTwoMutexesIO(&mu2, &sync.Mutex{}, "http://example.com")
+	BadIndirectSQLSprintf(nil, "1")
+	_ = GoodReflectEqualPointers(&SmallItem{}, &SmallItem{}, StructWithPtr{}, StructWithPtr{}, nil, nil)
 	_ = BadQueue([]int{1})
 	_ = BadQueueShift([]int{1})
 	_ = BadQueueCopyShift([]int{1})
@@ -581,6 +657,7 @@ func main() {
 		cfg.Rules[r] = string(config.Warn)
 	}
 	cfg.Rules["struct-padding"] = string(config.Warn)
+	cfg.Rules["security-sink"] = string(config.Warn)
 
 	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: false})
 	if err != nil {
@@ -630,6 +707,12 @@ func main() {
 		{"exponential-recursion", "BadSplitVarFib"},
 		{"exponential-recursion", "BadMethodFib"},
 		{"unclosed-body", "BadHTTPStatusCodeReturn"},
+		{"slice-prepend-in-loop", "BadPrependFieldInLoop"},
+		{"sort-in-loop", "BadSortFieldInLoop"},
+		{"string-concat-in-loop", "BadRightHandStringConcat"},
+		{"range-val-copy", "BadMapRangeValCopy"},
+		{"lock-held-across-io", "BadNestedTwoMutexesIO"},
+		{"security-sink", "sql.Query"},
 	} {
 		if !hasSym(req.kind, req.sym) {
 			t.Errorf("expected finding %s for %s, got %v", req.kind, req.sym, byKind[req.kind])
@@ -646,6 +729,8 @@ func main() {
 		{"bad-sync-pool", "GoodSyncPool"},
 		{"lock-held-across-io", "GoodLockFast"},
 		{"lock-held-across-io", "GoodEarlyUnlockBeforeIO"},
+		{"lock-held-across-io", "GoodBothBranchesUnlockBeforeIO"},
+		{"reflect-equal-comparable", "GoodReflectEqualPointers"},
 		{"unbounded-goroutine-loop", "GoodBoundedGo"},
 		{"exponential-recursion", "GoodMemoFib"},
 		{"exponential-recursion", "GoodTreeDFS"},

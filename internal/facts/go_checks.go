@@ -368,14 +368,17 @@ func (b *builder) collectGoIssues(e *loader.FileEntry, ff *FileFacts) {
 	fset := b.ld.Fset
 
 	// 1. Scan top-level and function-level constructs.
+	taintedStrs := map[types.Object]bool{}
 	ast.Inspect(e.Syntax, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.FuncDecl:
 			b.checkFuncGoIssues(node, ff, info, fset)
 		case *ast.ValueSpec:
 			b.checkValueSpecSecrets(node, ff, fset)
+			recordTaintedValueSpec(node, taintedStrs, info)
 		case *ast.AssignStmt:
 			b.checkAssignSecrets(node, ff, fset)
+			recordTaintedAssign(node, taintedStrs, info)
 		case *ast.KeyValueExpr:
 			b.checkKeyValueIssues(node, ff, info, fset)
 		case *ast.BasicLit:
@@ -383,10 +386,55 @@ func (b *builder) collectGoIssues(e *loader.FileEntry, ff *FileFacts) {
 				b.checkLiteralSecrets(node, "", ff, fset)
 			}
 		case *ast.CallExpr:
-			b.checkCallIssues(node, ff, info, fset)
+			b.checkCallIssues(node, taintedStrs, ff, info, fset)
 		}
 		return true
 	})
+}
+
+func recordTaintedValueSpec(vs *ast.ValueSpec, tainted map[types.Object]bool, info *types.Info) {
+	if info == nil {
+		return
+	}
+	for i, name := range vs.Names {
+		if name == nil || i >= len(vs.Values) {
+			continue
+		}
+		if tv := info.Types[vs.Values[i]]; tv.Value == nil && isDynamicStringExpr(vs.Values[i]) {
+			if obj := info.Defs[name]; obj != nil {
+				tainted[obj] = true
+			}
+		}
+	}
+}
+
+func recordTaintedAssign(as *ast.AssignStmt, tainted map[types.Object]bool, info *types.Info) {
+	if info == nil {
+		return
+	}
+	for i, lhs := range as.Lhs {
+		if i >= len(as.Rhs) {
+			continue
+		}
+		id, ok := lhs.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		obj := info.Defs[id]
+		if obj == nil {
+			obj = info.Uses[id]
+		}
+		if obj == nil {
+			continue
+		}
+		if as.Tok == token.ADD_ASSIGN {
+			tainted[obj] = true
+			continue
+		}
+		if tv := info.Types[as.Rhs[i]]; tv.Value == nil && isDynamicStringExpr(as.Rhs[i]) {
+			tainted[obj] = true
+		}
+	}
 }
 
 func (b *builder) checkFuncGoIssues(fn *ast.FuncDecl, ff *FileFacts, info *types.Info, fset *token.FileSet) {
@@ -1180,7 +1228,7 @@ func isBenignSecretValue(val string) bool {
 	return allUpper
 }
 
-func (b *builder) checkCallIssues(call *ast.CallExpr, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+func (b *builder) checkCallIssues(call *ast.CallExpr, taintedStrs map[types.Object]bool, ff *FileFacts, info *types.Info, fset *token.FileSet) {
 	if call == nil {
 		return
 	}
@@ -1225,8 +1273,15 @@ func (b *builder) checkCallIssues(call *ast.CallExpr, ff *FileFacts, info *types
 				qIdx = 1
 			}
 			if qIdx < len(call.Args) {
-				tv := info.Types[call.Args[qIdx]]
-				if tv.Value == nil && isDynamicStringExpr(call.Args[qIdx]) {
+				arg := call.Args[qIdx]
+				tv := info.Types[arg]
+				isTainted := false
+				if id, ok := arg.(*ast.Ident); ok {
+					if obj := info.Uses[id]; obj != nil && taintedStrs[obj] {
+						isTainted = true
+					}
+				}
+				if tv.Value == nil && (isDynamicStringExpr(arg) || isTainted) {
 					ff.GoIssues = append(ff.GoIssues, GoIssue{
 						Kind: "security-sink", Rule: "security-sink", Symbol: "sql." + calleeName,
 						Line: pos.Line, Col: pos.Column - 1,

@@ -524,6 +524,8 @@ func checkStringConcatInLoop(as *ast.AssignStmt, lc *loopCtx, fnName string, ff 
 		if bin, ok := as.Rhs[0].(*ast.BinaryExpr); ok && bin.Op == token.ADD {
 			if id, ok := bin.X.(*ast.Ident); ok && info.Uses[id] == obj {
 				isConcat = true
+			} else if id, ok := bin.Y.(*ast.Ident); ok && info.Uses[id] == obj {
+				isConcat = true
 			}
 		}
 	}
@@ -549,8 +551,8 @@ func checkSlicePrependInLoop(as *ast.AssignStmt, fnName string, ff *FileFacts, f
 	if len(as.Lhs) != 1 || len(as.Rhs) != 1 {
 		return
 	}
-	lhsID, ok := as.Lhs[0].(*ast.Ident)
-	if !ok {
+	lhsName := targetExprName(as.Lhs[0])
+	if lhsName == "" {
 		return
 	}
 	call, ok := as.Rhs[0].(*ast.CallExpr)
@@ -564,14 +566,28 @@ func checkSlicePrependInLoop(as *ast.AssignStmt, fnName string, ff *FileFacts, f
 	if _, isComp := call.Args[0].(*ast.CompositeLit); !isComp {
 		return
 	}
-	if argID, ok := call.Args[1].(*ast.Ident); ok && argID.Name == lhsID.Name {
+	if targetExprName(call.Args[1]) == lhsName {
 		pos := fset.Position(call.Pos())
 		ff.GoIssues = append(ff.GoIssues, GoIssue{
 			Kind: "slice-prepend-in-loop", Rule: "slice-prepend-in-loop",
 			Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
-			Message: fmt.Sprintf("Prepending to slice %q inside loop causes O(N^2) copies; append and reverse after the loop", lhsID.Name),
+			Message: fmt.Sprintf("Prepending to slice %q inside loop causes O(N^2) copies; append and reverse after the loop", lhsName),
 		})
 	}
+}
+
+func targetExprName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		base := targetExprName(e.X)
+		if base == "" {
+			return ""
+		}
+		return base + "." + e.Sel.Name
+	}
+	return ""
 }
 
 func checkSliceQueueShift(body *ast.BlockStmt, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
@@ -817,17 +833,19 @@ func checkLoopOuterSliceSort(call *ast.CallExpr, lc *loopCtx, fnName string, pos
 	if len(call.Args) < 1 {
 		return
 	}
-	argID, ok := call.Args[0].(*ast.Ident)
-	if !ok {
+	name := targetExprName(call.Args[0])
+	if name == "" {
 		return
 	}
-	if obj := info.Uses[argID]; obj != nil && !lc.loopDecls[obj] {
-		ff.GoIssues = append(ff.GoIssues, GoIssue{
-			Kind: "sort-in-loop", Rule: "sort-in-loop",
-			Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
-			Message: fmt.Sprintf("Sorting outer slice %q inside loop is O(N^2 log N); sort once after the loop or use container/heap", argID.Name),
-		})
+	rootObj := rootIdentObj(call.Args[0], info)
+	if rootObj == nil || lc.loopDecls[rootObj] {
+		return
 	}
+	ff.GoIssues = append(ff.GoIssues, GoIssue{
+		Kind: "sort-in-loop", Rule: "sort-in-loop",
+		Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
+		Message: fmt.Sprintf("Sorting outer slice %q inside loop is O(N^2 log N); sort once after the loop or use container/heap", name),
+	})
 }
 
 func checkLoopCompileCall(call *ast.CallExpr, pkgPath, name, fnName string, pos token.Position, ff *FileFacts, info *types.Info) {
@@ -1098,11 +1116,15 @@ func checkRangeValCopy(rs *ast.RangeStmt, fnName string, ff *FileFacts, info *ty
 		return
 	}
 	var elem types.Type
+	isMap := false
 	switch u := types.Unalias(t).Underlying().(type) {
 	case *types.Slice:
 		elem = u.Elem()
 	case *types.Array:
 		elem = u.Elem()
+	case *types.Map:
+		elem = u.Elem()
+		isMap = true
 	default:
 		return
 	}
@@ -1112,10 +1134,14 @@ func checkRangeValCopy(rs *ast.RangeStmt, fnName string, ff *FileFacts, info *ty
 	sz := amd64Sizes.Sizeof(elem)
 	if sz >= 128 {
 		pos := fset.Position(id.Pos())
+		msg := fmt.Sprintf("Range value %q copies %d-byte element on every iteration; iterate by index instead", id.Name, sz)
+		if isMap {
+			msg = fmt.Sprintf("Range value %q copies %d-byte map value on every iteration; store pointers (*T) in the map if iterated on hot paths", id.Name, sz)
+		}
 		ff.GoIssues = append(ff.GoIssues, GoIssue{
 			Kind: "range-val-copy", Rule: "range-val-copy",
 			Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
-			Message: fmt.Sprintf("Range value %q copies %d-byte element on every iteration; iterate by index instead", id.Name, sz),
+			Message: msg,
 			Extra:   map[string]string{"bytes": fmt.Sprint(sz)},
 		})
 	}
@@ -1457,60 +1483,80 @@ func isGrowableBufferPtr(elem types.Type) bool {
 }
 
 func checkLockHeldAcrossIO(body *ast.BlockStmt, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
-	walkLockIOStmts(body.List, false, fnName, ff, info, fset)
+	walkLockIOStmts(body.List, map[types.Object]bool{}, fnName, ff, info, fset)
 }
 
-func walkLockIOStmts(stmts []ast.Stmt, locked bool, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) bool {
+func walkLockIOStmts(stmts []ast.Stmt, held map[types.Object]bool, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) (map[types.Object]bool, bool) {
 	for _, st := range stmts {
 		switch s := st.(type) {
+		case *ast.ReturnStmt:
+			if len(held) > 0 {
+				inspectLockIOCalls(s, fnName, ff, info, fset)
+			}
+			return held, true
+		case *ast.BranchStmt:
+			return held, true
 		case *ast.ExprStmt:
 			if call, ok := s.X.(*ast.CallExpr); ok {
 				if isMutexLockCall(call, info) {
-					locked = true
+					if obj := mutexCallKey(call, info); obj != nil {
+						held[obj] = true
+					}
 					continue
 				}
 				if isMutexUnlockCall(call, info) {
-					locked = false
+					if obj := mutexCallKey(call, info); obj != nil {
+						delete(held, obj)
+					} else {
+						clear(held)
+					}
 					continue
 				}
 			}
-			if locked {
+			if len(held) > 0 {
 				inspectLockIOCalls(s.X, fnName, ff, info, fset)
 			}
 		case *ast.DeferStmt:
 			// defer mu.Unlock() keeps the lock held until function return.
 			continue
 		case *ast.BlockStmt:
-			locked = walkLockIOStmts(s.List, locked, fnName, ff, info, fset)
+			var term bool
+			held, term = walkLockIOStmts(s.List, held, fnName, ff, info, fset)
+			if term {
+				return held, true
+			}
 		case *ast.IfStmt:
-			if locked {
+			if len(held) > 0 {
 				if s.Init != nil {
 					inspectLockIOCalls(s.Init, fnName, ff, info, fset)
 				}
 				inspectLockIOCalls(s.Cond, fnName, ff, info, fset)
 			}
-			walkLockIOStmts(s.Body.List, locked, fnName, ff, info, fset)
+			bodyHeld, bodyTerm := walkLockIOStmts(s.Body.List, cloneObjSet(held), fnName, ff, info, fset)
+			elseHeld, elseTerm := cloneObjSet(held), false
 			if s.Else != nil {
-				walkLockIOStmts([]ast.Stmt{s.Else}, locked, fnName, ff, info, fset)
+				elseHeld, elseTerm = walkLockIOStmts([]ast.Stmt{s.Else}, elseHeld, fnName, ff, info, fset)
 			}
+			if s.Else != nil && bodyTerm && elseTerm {
+				return map[types.Object]bool{}, true
+			}
+			held = mergeHeldLocks(bodyHeld, bodyTerm, elseHeld, elseTerm, s.Else != nil)
 		case *ast.ForStmt:
-			if locked && s.Body != nil {
-				walkLockIOStmts(s.Body.List, locked, fnName, ff, info, fset)
-			} else if s.Body != nil {
-				walkLockIOStmts(s.Body.List, false, fnName, ff, info, fset)
+			if s.Body != nil {
+				walkLockIOStmts(s.Body.List, cloneObjSet(held), fnName, ff, info, fset)
 			}
 		case *ast.RangeStmt:
 			if s.Body != nil {
-				walkLockIOStmts(s.Body.List, locked, fnName, ff, info, fset)
+				walkLockIOStmts(s.Body.List, cloneObjSet(held), fnName, ff, info, fset)
 			}
 		case *ast.SwitchStmt:
-			if locked && s.Tag != nil {
+			if len(held) > 0 && s.Tag != nil {
 				inspectLockIOCalls(s.Tag, fnName, ff, info, fset)
 			}
 			if s.Body != nil {
 				for _, cc := range s.Body.List {
 					if cl, ok := cc.(*ast.CaseClause); ok {
-						walkLockIOStmts(cl.Body, locked, fnName, ff, info, fset)
+						walkLockIOStmts(cl.Body, cloneObjSet(held), fnName, ff, info, fset)
 					}
 				}
 			}
@@ -1518,7 +1564,7 @@ func walkLockIOStmts(stmts []ast.Stmt, locked bool, fnName string, ff *FileFacts
 			if s.Body != nil {
 				for _, cc := range s.Body.List {
 					if cl, ok := cc.(*ast.CaseClause); ok {
-						walkLockIOStmts(cl.Body, locked, fnName, ff, info, fset)
+						walkLockIOStmts(cl.Body, cloneObjSet(held), fnName, ff, info, fset)
 					}
 				}
 			}
@@ -1526,17 +1572,50 @@ func walkLockIOStmts(stmts []ast.Stmt, locked bool, fnName string, ff *FileFacts
 			if s.Body != nil {
 				for _, cc := range s.Body.List {
 					if cl, ok := cc.(*ast.CommClause); ok {
-						walkLockIOStmts(cl.Body, locked, fnName, ff, info, fset)
+						walkLockIOStmts(cl.Body, cloneObjSet(held), fnName, ff, info, fset)
 					}
 				}
 			}
 		default:
-			if locked {
+			if len(held) > 0 {
 				inspectLockIOCalls(st, fnName, ff, info, fset)
 			}
 		}
 	}
-	return locked
+	return held, false
+}
+
+func mergeHeldLocks(bodyHeld map[types.Object]bool, bodyTerm bool, elseHeld map[types.Object]bool, elseTerm bool, hasElse bool) map[types.Object]bool {
+	if hasElse {
+		if bodyTerm && !elseTerm {
+			return elseHeld
+		}
+		if !bodyTerm && elseTerm {
+			return bodyHeld
+		}
+		if bodyTerm && elseTerm {
+			return map[types.Object]bool{}
+		}
+	} else if bodyTerm {
+		// If-body returned/branched unconditionally; fallthrough only comes from not taking the if.
+		return elseHeld
+	}
+	merged := cloneObjSet(bodyHeld)
+	for k := range elseHeld {
+		merged[k] = true
+	}
+	return merged
+}
+
+func mutexCallKey(call *ast.CallExpr, info *types.Info) types.Object {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	if obj := selectorTargetObj(sel.X, info); obj != nil {
+		return obj
+	}
+	return rootIdentObj(sel.X, info)
 }
 
 func inspectLockIOCalls(node ast.Node, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
@@ -1649,21 +1728,21 @@ func checkReflectEqualComparable(body *ast.BlockStmt, fnName string, ff *FileFac
 			return true
 		}
 		pos := fset.Position(call.Pos())
-		if types.Comparable(tA) {
+		if isSafeValueEqual(tA, nil) {
 			ff.GoIssues = append(ff.GoIssues, GoIssue{
 				Kind: "reflect-equal-comparable", Rule: "reflect-equal-comparable",
 				Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
-				Message: fmt.Sprintf("reflect.DeepEqual on comparable type %s can be replaced with == for faster zero-reflection comparison", tA.String()),
+				Message: fmt.Sprintf("reflect.DeepEqual on comparable value type %s can be replaced with == for faster zero-reflection comparison", tA.String()),
 			})
 			return true
 		}
-		if sl, ok := types.Unalias(tA).Underlying().(*types.Slice); ok && types.Comparable(sl.Elem()) && !types.IsInterface(sl.Elem()) {
+		if sl, ok := types.Unalias(tA).Underlying().(*types.Slice); ok && isSafeValueEqual(sl.Elem(), nil) {
 			ff.GoIssues = append(ff.GoIssues, GoIssue{
 				Kind: "reflect-equal-comparable", Rule: "reflect-equal-comparable",
 				Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
 				Message: fmt.Sprintf("reflect.DeepEqual on %s can be replaced with slices.Equal", tA.String()),
 			})
-		} else if mp, ok := types.Unalias(tA).Underlying().(*types.Map); ok && types.Comparable(mp.Elem()) && !types.IsInterface(mp.Elem()) {
+		} else if mp, ok := types.Unalias(tA).Underlying().(*types.Map); ok && isSafeValueEqual(mp.Elem(), nil) {
 			ff.GoIssues = append(ff.GoIssues, GoIssue{
 				Kind: "reflect-equal-comparable", Rule: "reflect-equal-comparable",
 				Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
@@ -1672,6 +1751,44 @@ func checkReflectEqualComparable(body *ast.BlockStmt, fnName string, ff *FileFac
 		}
 		return true
 	})
+}
+
+// isSafeValueEqual reports whether Go's `==` operator has identical deep-value
+// semantics to reflect.DeepEqual for t (excludes pointers, interfaces, channels,
+// unsafe.Pointer, slices, maps, and structs/arrays recursively containing them).
+func isSafeValueEqual(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if seen[t] {
+		return true
+	}
+	switch u := t.(type) {
+	case *types.Basic:
+		return u.Kind() != types.Invalid && u.Kind() != types.UnsafePointer
+	case *types.Named:
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		seen[t] = true
+		return isSafeValueEqual(u.Underlying(), seen)
+	case *types.Array:
+		return isSafeValueEqual(u.Elem(), seen)
+	case *types.Struct:
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		seen[t] = true
+		for i := 0; i < u.NumFields(); i++ {
+			if !isSafeValueEqual(u.Field(i).Type(), seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func checkExponentialRecursion(fn *ast.FuncDecl, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
