@@ -212,3 +212,39 @@ func TestInvalidRuleSeverityRejected(t *testing.T) {
 		t.Errorf("expected error for invalid override rule severity, got nil")
 	}
 }
+
+func TestHealthMaxThresholdsRespected(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := dir + "/.gooserc.json"
+	body := `{
+		"health": {
+			"maxCyclomatic": 3,
+			"maxCognitive": 4,
+			"maxUnitSize": 25,
+			"maxCrap": 12.5,
+			"maxFileLines": 100
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := loadFile(cfgPath, LoadOptions{}, nil, 0)
+	if err != nil {
+		t.Fatalf("loadFile failed: %v", err)
+	}
+	if cfg.MaxCyclomatic() != 3 {
+		t.Errorf("MaxCyclomatic() = %d, want 3", cfg.MaxCyclomatic())
+	}
+	if cfg.MaxCognitive() != 4 {
+		t.Errorf("MaxCognitive() = %d, want 4", cfg.MaxCognitive())
+	}
+	if cfg.MaxUnitSize() != 25 {
+		t.Errorf("MaxUnitSize() = %d, want 25", cfg.MaxUnitSize())
+	}
+	if cfg.MaxCrapF() != 12.5 {
+		t.Errorf("MaxCrapF() = %v, want 12.5", cfg.MaxCrapF())
+	}
+	if cfg.MaxFileLines() != 100 {
+		t.Errorf("MaxFileLines() = %d, want 100", cfg.MaxFileLines())
+	}
+}

@@ -457,7 +457,7 @@ func registerCommands() {
 	})
 
 	Register(&Command{
-		Name: "version", Summary: "Print the tools version",
+		Name: "version", Summary: "Print the tool version",
 		Run: func(ctx context.Context, f *Flags) int {
 			fmt.Println("goose " + version.Version)
 			return 0
@@ -2057,10 +2057,10 @@ Usage:
 Commands:
   dead-code, check   Find unused files, symbols, fields, methods, and deps`)
 	for _, c := range registry {
-		if c.Name == "dead-code" || c.Name == "version" || c.Name == "explain" || c.Name == "init" {
+		if c.Name == "dead-code" {
 			continue
 		}
-		fmt.Printf("  %-16s %s\n", c.Name, c.Summary)
+		fmt.Printf("  %-18s %s\n", c.Name, c.Summary)
 	}
 	fmt.Println(`
 Run 'goose <command> --help' for command flags. Global flags:

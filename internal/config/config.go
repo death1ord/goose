@@ -584,9 +584,10 @@ func loadFile(path string, opts LoadOptions, seen []string, depth int) (*Config,
 	if err != nil {
 		return nil, nil, err
 	}
-	base := Defaults()
-	base.Extends = sources
-	base.Rules = map[string]string{}
+	base := &Config{
+		Extends: sources,
+		Rules:   map[string]string{},
+	}
 	if err := json.Unmarshal(mergedBytes, base); err != nil {
 		return nil, nil, fmt.Errorf("invalid config %s: %w", abs, err)
 	}
@@ -900,11 +901,13 @@ func Merge(parent, child *Config) *Config {
 	_ = json.Unmarshal(cj, &cm)
 	merged := deepMerge(pm, cm)
 	data, _ := json.Marshal(merged)
-	res := Defaults()
-	res.Rules = map[string]string{}
+	res := &Config{
+		Rules: map[string]string{},
+	}
 	if err := json.Unmarshal(data, res); err != nil {
 		return child
 	}
+	res.applyDefaults()
 	res.Root = child.Root
 	res.LoadedFrom = child.LoadedFrom
 	return res
