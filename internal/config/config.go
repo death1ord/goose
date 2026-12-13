@@ -591,6 +591,9 @@ func loadFile(path string, opts LoadOptions, seen []string, depth int) (*Config,
 		return nil, nil, fmt.Errorf("invalid config %s: %w", abs, err)
 	}
 	base.applyDefaults()
+	if err := base.validateRules(abs); err != nil {
+		return nil, nil, err
+	}
 	if base.MinimumVersion != "" {
 		cmp, ok := compareVersion(Version(), base.MinimumVersion)
 		if ok && cmp < 0 {
@@ -923,6 +926,22 @@ func deepMerge(a, b map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func (c *Config) validateRules(path string) error {
+	for name, raw := range c.Rules {
+		if _, ok := ParseSeverity(raw); !ok {
+			return fmt.Errorf("invalid config %s: rule %q has invalid severity %q (expected \"error\", \"warn\", or \"off\")", path, name, raw)
+		}
+	}
+	for i, ov := range c.Overrides {
+		for name, raw := range ov.Rules {
+			if _, ok := ParseSeverity(raw); !ok {
+				return fmt.Errorf("invalid config %s: overrides[%d] rule %q has invalid severity %q (expected \"error\", \"warn\", or \"off\")", path, i, name, raw)
+			}
+		}
+	}
+	return nil
 }
 
 // RuleSeverity returns the resolved severity for a finding kind, applying

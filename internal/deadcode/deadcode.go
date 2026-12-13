@@ -1498,7 +1498,7 @@ func (r *Result) runSuppressions(a *Analysis) {
 				continue
 			}
 			for _, s := range ff.Suppressions {
-				if s.Used || s.Kind == "end" {
+				if s.Used || s.Kind == "end" || isOtherEngineOnlySuppression(s) {
 					continue
 				}
 				r.Stale++
@@ -1643,12 +1643,48 @@ func suppressionTypeMatches(s *facts.Suppression, kind string) bool {
 	rule := report.RuleForKind(kind)
 	plural := report.Plural(kind)
 	for _, t := range s.Types {
+		if t == "*" {
+			return true
+		}
 		c := config.CanonicalRule(t)
 		if c == rule || c == plural || t == kind || c == kind {
 			return true
 		}
 	}
 	return false
+}
+
+var nonDeadCodeRules = map[string]bool{
+	"circular-dependencies":  true,
+	"package-cycle":          true,
+	"boundary-violation":     true,
+	"policy-violation":       true,
+	"deep-import":            true,
+	"complexity-cyclomatic":  true,
+	"complexity-cognitive":   true,
+	"complexity-crap":        true,
+	"complexity-file-lines":  true,
+	"large-function":         true,
+	"large-file":             true,
+	"duplicated-code":        true,
+	"coverage-gaps":          true,
+	"weakened-tests":         true,
+	"added-suppression":      true,
+	"test-only-branch":       true,
+	"diverged-clone-sibling": true,
+	"added-dependency":       true,
+}
+
+func isOtherEngineOnlySuppression(s *facts.Suppression) bool {
+	if len(s.Types) == 0 {
+		return false
+	}
+	for _, t := range s.Types {
+		if t == "*" || !nonDeadCodeRules[config.CanonicalRule(t)] {
+			return false
+		}
+	}
+	return true
 }
 
 func startEndLine(ff *facts.FileFacts, start *facts.Suppression) int {

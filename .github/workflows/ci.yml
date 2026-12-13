@@ -41,10 +41,13 @@ jobs:
         run: go test -race -count=1 ./...
 
       - name: Build goose binary
-        run: go build -o "${RUNNER_TEMP}/goose" ./cmd/goose
+        run: |
+          go build -o "${RUNNER_TEMP}/goose" ./cmd/goose
 
       - name: Dogfood goose dead-code & optimization rules
-        run: "${RUNNER_TEMP}/goose" dead-code --no-cache --fail-on-issues
+        run: |
+          "${RUNNER_TEMP}/goose" dead-code --no-cache --fail-on-issues
 
       - name: Dogfood goose architecture rules
-        run: "${RUNNER_TEMP}/goose" architecture --fail-on-issues
+        run: |
+          "${RUNNER_TEMP}/goose" architecture --fail-on-issues

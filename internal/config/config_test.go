@@ -193,3 +193,22 @@ func TestRuleNames(t *testing.T) {
 		t.Fatalf("RuleNames returned empty slice")
 	}
 }
+
+func TestInvalidRuleSeverityRejected(t *testing.T) {
+	dir := t.TempDir()
+	badTop := dir + "/bad_top.json"
+	if err := os.WriteFile(badTop, []byte(`{"rules":{"unused-exports":"banana"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadFile(badTop, LoadOptions{}, nil, 0); err == nil {
+		t.Errorf("expected error for invalid top-level rule severity, got nil")
+	}
+
+	badOv := dir + "/bad_ov.json"
+	if err := os.WriteFile(badOv, []byte(`{"overrides":[{"files":["*.go"],"rules":{"*":"bogus"}}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadFile(badOv, LoadOptions{}, nil, 0); err == nil {
+		t.Errorf("expected error for invalid override rule severity, got nil")
+	}
+}

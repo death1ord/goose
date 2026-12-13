@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/tools/go/packages"
 	"goose/internal/loader"
@@ -273,7 +274,7 @@ func (b *builder) collectFileTrivia(e *loader.FileEntry, ff *FileFacts) {
 				}
 				s := &Suppression{
 					Kind: kind, Line: pos.Line, Col: col, Raw: trim,
-					Types: strings.Fields(typesPart), Reason: reason,
+					Types: parseSuppTypes(typesPart), Reason: reason,
 					HasReason: reason != "",
 				}
 				ff.Suppressions = append(ff.Suppressions, s)
@@ -283,10 +284,23 @@ func (b *builder) collectFileTrivia(e *loader.FileEntry, ff *FileFacts) {
 }
 
 func cutSupp(s string) (string, string) {
-	if i := strings.Index(s, " -- "); i >= 0 {
-		return s[:i], strings.TrimSpace(s[i+4:])
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] != '-' || s[i+1] != '-' {
+			continue
+		}
+		prevOK := i == 0 || unicode.IsSpace(rune(s[i-1]))
+		nextOK := i+2 == len(s) || unicode.IsSpace(rune(s[i+2]))
+		if prevOK && nextOK {
+			return strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+2:])
+		}
 	}
 	return s, ""
+}
+
+func parseSuppTypes(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
 }
 
 // ---------------------------------------------------------------------------

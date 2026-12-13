@@ -886,3 +886,84 @@ func main() {
 		t.Errorf("expected unused-test-dependency for example.com/td under production mode")
 	}
 }
+
+func TestSuppressionVariantsAndCrossEngineSafety(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module testmod\n\ngo 1.24\n",
+		"main.go": `package main
+
+import "testmod/lib"
+
+func main() {
+	lib.Used()
+}
+`,
+		"lib/lib.go": `package lib
+
+func Used() {}
+
+// goose-ignore-next-line unused-export,unused-unexported -- comma separated multi rule
+func SupComma() {}
+
+// goose-ignore-next-line -- bare wildcard with reason
+func SupBare() {}
+
+// goose-ignore-next-line * -- star wildcard with reason
+func SupStar() {}
+
+// goose-ignore-next-line unused-exports -- plural alias
+func SupPlural() {}
+
+// goose-ignore-next-line boundary-violation -- owned by architecture engine
+func ArchSuppressed() {}
+
+func StillDead() {}
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.Defaults()
+	cfg.Root = dir
+	cfg.Rules["require-suppression-reason"] = string(config.Warn)
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := facts.Build(ld)
+	g := graph.Build(proj)
+	res := Run(&Analysis{Proj: proj, Graph: g, Cfg: cfg})
+
+	var deadSyms []string
+	for _, f := range res.Findings {
+		switch f.Kind {
+		case "unused-export", "unused-unexported":
+			sym, _ := f.Extra["symbol"].(string)
+			deadSyms = append(deadSyms, sym)
+		case "stale-suppression":
+			t.Errorf("unexpected stale-suppression at line %d: %v", f.Line, f.Extra)
+		case "missing-suppression-reason":
+			t.Errorf("unexpected missing-suppression-reason at line %d: %v", f.Line, f.Extra)
+		}
+	}
+	// ArchSuppressed (boundary-violation only) and StillDead should be the only dead exports.
+	want := map[string]bool{"ArchSuppressed": true, "StillDead": true}
+	got := map[string]bool{}
+	for _, s := range deadSyms {
+		got[s] = true
+	}
+	if len(got) != len(want) || !got["ArchSuppressed"] || !got["StillDead"] {
+		t.Errorf("expected dead symbols %v, got %v", want, deadSyms)
+	}
+}

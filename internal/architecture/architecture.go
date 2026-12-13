@@ -278,6 +278,9 @@ func kindMatches(s *facts.Suppression, kind, rule string) bool {
 	}
 	plural := report.Plural(kind)
 	for _, t := range s.Types {
+		if t == "*" {
+			return true
+		}
 		c := config.CanonicalRule(t)
 		if c == rule || c == plural || t == kind || c == kind {
 			return true
