@@ -23,7 +23,13 @@ func burnAllocForPprofTest() [][]byte {
 }
 
 func TestParseRealGoHeapProfileAndAnnotate(t *testing.T) {
+	// Default MemProfileRate (512 KB) uses probabilistic exponential sampling,
+	// which can occasionally record 0 samples for a 2 MB allocation on CI.
+	// Sampling every allocation guarantees deterministic heap profile capture.
+	oldRate := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
 	kept := burnAllocForPprofTest()
+	runtime.MemProfileRate = oldRate
 	runtime.GC()
 	defer runtime.KeepAlive(kept)
 

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"goose/internal/config"
 )
 
 func TestMCPServerAndAllCommand(t *testing.T) {
@@ -179,5 +181,25 @@ func TestRegressionAuditHygieneSarifFixGuardAndOnlySkip(t *testing.T) {
 	outTrace, traceCode := executeCapturedCLI(context.Background(), []string{"dead-code", "--quiet", "--root", dir, "--trace", "main.go:Live"})
 	if traceCode != 0 || strings.Contains(outTrace, "loaded config:") || !strings.Contains(outTrace, "func Live") {
 		t.Errorf("unexpected trace output (code=%d): %q", traceCode, outTrace)
+	}
+}
+
+func TestExplainCoversAllCanonicalRules(t *testing.T) {
+	for _, rule := range config.SortedRules() {
+		if _, text, ok := lookupExplanation(rule); !ok || text == "" {
+			t.Errorf("goose explain missing explanation for canonical rule %q", rule)
+		}
+	}
+}
+
+func TestUnknownSubcommandReturnsExit2(t *testing.T) {
+	dir := t.TempDir()
+	out, code := executeCapturedCLI(context.Background(), []string{"not-a-real-command", "--root", dir})
+	if code != 2 || !strings.Contains(out, "unknown command") {
+		t.Errorf("expected unknown subcommand to exit 2 with message, got code=%d out=%q", code, out)
+	}
+	helpOut, helpCode := executeCapturedCLI(context.Background(), []string{"help"})
+	if helpCode != 0 || !strings.Contains(helpOut, "dead-code") {
+		t.Errorf("expected `goose help` to print help and exit 0, got code=%d out=%q", helpCode, helpOut)
 	}
 }

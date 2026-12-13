@@ -96,9 +96,8 @@ func Fingerprint(kind, path string, identity ...string) string {
 }
 
 var pluralOverrides = map[string]string{
-	"copylocks":     "copylocks",
-	"file-lines":    "file-lines",
-	"coverage-gaps": "coverage-gaps",
+	"copylocks":  "copylocks",
+	"file-lines": "file-lines",
 }
 
 // Plural renders the JSON section key for a finding kind.

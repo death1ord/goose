@@ -91,8 +91,30 @@ func parseAndRunCombined(ctx context.Context, argv []string) int {
 	if err := validateRunFlags("", f); err != nil {
 		return usage(err)
 	}
+	if len(f.Args) > 0 {
+		arg := f.Args[0]
+		if !looksLikeExistingPathOrGlob(f.Root, arg) {
+			return usage(ErrUsage{fmt.Sprintf("unknown command %q (run `goose --help` for commands)", arg)})
+		}
+	}
 	applyThreads(f)
 	return runCombined(ctx, f)
+}
+
+func looksLikeExistingPathOrGlob(root, arg string) bool {
+	if arg == "." || arg == ".." || strings.ContainsAny(arg, "/*?[") || strings.ContainsRune(arg, filepath.Separator) {
+		return true
+	}
+	if root == "" {
+		root = "."
+	}
+	if _, err := os.Stat(filepath.Join(root, arg)); err == nil {
+		return true
+	}
+	if _, err := os.Stat(arg); err == nil {
+		return true
+	}
+	return false
 }
 
 // applyThreads bounds the Go scheduler with --threads. go/packages caps its
@@ -111,7 +133,9 @@ func splitCommand(argv []string) (string, []string) {
 	if len(argv) == 0 || isFlag(argv[0]) {
 		return "", argv
 	}
-	known := map[string]string{}
+	known := map[string]string{
+		"help": "help",
+	}
 	for _, c := range registry {
 		known[c.Name] = c.Name
 	}
@@ -2053,58 +2077,77 @@ Run 'goose <command> --help' for command flags. Global flags:
 // ---------------------------------------------------------------------------
 
 var explanations = map[string]string{
-	"unused-file":               "A file is unused when no entry point can reach its package by\nimport. Entry points are main packages and --root config entries.",
-	"unused-export":             "An export is unused when no other package references it. Entry\npackages keep their exports by default, because a host or a plugin\nreads them by path.",
-	"unused-unexported":         "An unexported symbol is unused when nothing in its own package\nreads it. Interface implementations and used interfaces keep their\nmethods.",
-	"unused-field":              "A struct field is unused when code never reads or writes it, and no\nreflect-based marshal reaches this type through a struct tag.",
-	"unused-method":             "A method is unused when nothing calls it and no used interface or\nimplementor keeps it alive.",
-	"unused-dependency":         "A dependency is unused when no file imports it. Test-only imports\ncount as used in non-production runs.",
-	"unlisted-dependency":       "An import is unlisted when its module path does not appear in any\ngo.mod require of the project.",
-	"unresolved-import":         "An import is unresolved when go list cannot find it. Generate it,\nvendor it, or add it to ignoreUnresolvedImports.",
-	"circular-dependency":       "A package cycle forms when A imports B and B imports A (possibly\nthrough more packages). Go itself rejects import cycles between\npackages in one module; cycles across workspaces still block\nindependent builds.",
-	"boundary-violation":        "A boundary violation crosses an architecture zone rule you defined\nin boundaries.",
-	"deep-import":               "A deep import bypasses a top-level package root to import a nested\nsubpackage directly.",
-	"complexity-finding":        "A function exceeds the cyclomatic or cognitive ceiling. Split the\ndecision logic into named helpers.",
-	"stale-suppression":         "A goose-ignore comment no longer matches any finding. Delete it.",
-	"write-only-field":          "A struct field is initialized or assigned but never read anywhere in\nthe project.",
-	"write-only-variable":       "A package-level variable is assigned to but never read.",
-	"can-be-unexported":         "An exported symbol is only referenced within its own declaring\npackage and can be unexported to shrink the package API.",
-	"unused-interface-method":   "An explicit method on a live interface has zero call sites across\nthe project.",
-	"unused-parameter":          "A function or method parameter is never read inside its body.",
-	"unused-receiver":           "A named method receiver is never referenced inside the method body.",
-	"struct-padding":            "A struct wastes memory on alignment padding; reordering its fields\nby alignment shrinks its 64-bit size.",
-	"nil-error-interface":       "A typed nil pointer is returned as an error interface, producing a\nnon-nil error interface value (err != nil is true).",
-	"context-leak":              "context.WithCancel, WithTimeout, or WithDeadline is called without\ncalling the returned CancelFunc on all paths.",
-	"defer-in-loop":             "A defer statement inside a for/range loop delays resource cleanup\nuntil the enclosing function returns.",
-	"unclosed-body":             "An *http.Response.Body or *sql.Rows result is never closed.",
-	"copylocks":                 "A sync primitive (Mutex, RWMutex, WaitGroup, Once, Cond, Map, Pool)\nis copied by value.",
-	"security-sink":             "A dynamically constructed command, SQL query, or insecure TLS\nconfiguration reaches a dangerous execution sink.",
-	"secret-in-code":            "A hardcoded private key, API token, or secret credential literal\nappears in source code.",
-	"feature-flag":              "A feature flag check via SDK call or environment variable prefix was\ndetected.",
-	"stale-feature-flag":        "A feature flag check matches a stale feature flag configuration.",
-	"diverged-clone-sibling":    "One instance of a duplicated code block was modified in the diff\nwhile its clone sibling was left untouched.",
-	"added-suppression":         "A new goose-ignore suppression comment was introduced in the diff.",
-	"weakened-tests":            "A test file added a Skip call or removed test assertions in the diff.",
-	"test-only-branch":          "Production code introduced a runtime branch conditioned on running under go test.",
-	"added-dependency":          "A new direct module dependency was added to go.mod in the diff.",
-	"linear-search-in-loop":     "A slice is linearly scanned inside an outer loop (O(N*M)). Pre-index the\nslice into a map[T]struct{} or map[K]V outside the loop.",
-	"slice-prepend-in-loop":     "Prepending to a slice inside a loop copies all elements each iteration\n(O(N^2)). Append normally and call slices.Reverse after the loop.",
-	"slice-queue-shift":         "Popping from the front of a slice in a loop either shifts O(N) elements\neach iteration or leaks the backing array when combined with append.\nUse a ring buffer or head-index cursor.",
-	"sort-in-loop":              "Sorting an outer slice inside a loop runs in O(N^2 log N). Sort once\nafter the loop or maintain a container/heap.",
-	"sort-for-extremum":         "Sorting a slice only to read [0] or [len-1] costs O(N log N) instead of\nO(N) via slices.Min / slices.Max.",
-	"string-concat-in-loop":     "Concatenating a string with += inside a loop reallocates and copies the\nwhole string each iteration (O(N^2)). Use strings.Builder.",
-	"compile-in-loop":           "Compiling a regexp or template inside a loop repeats compilation on every\niteration. Hoist it to a package var or before the loop.",
-	"unpreallocated-collection": "A slice or map populated unconditionally over a known-size range lacks\ninitial capacity. Use make([]T, 0, len(src)) or make(map[K]V, len(src)).",
-	"bytes-string-conv-in-loop": "Converting []byte to string (or vice versa) to call strings.*/bytes.*\ninside a loop allocates every iteration. Call the matching bytes/strings API.",
-	"bad-sync-pool":             "Passing a non-pointer to sync.Pool.Put allocates on every Put (interface\nboxing), or pooling a growable buffer without checking Cap() leaks memory.",
-	"range-val-copy":            "Ranging by value over elements >= 128 bytes copies the full struct on\nevery iteration. Iterate by index instead.",
-	"rwmutex-never-rlocked":     "A sync.RWMutex is exclusively locked but RLock is never called anywhere\nin the project. Replace with sync.Mutex.",
-	"lock-held-across-io":       "Blocking network, database, command, or Sleep calls are executed while a\nmutex lock is held, serializing concurrent goroutines.",
-	"unbounded-goroutine-loop":  "Spawning a goroutine per item in a range loop without a semaphore or\nerrgroup.SetLimit risks unbounded memory and FD exhaustion.",
-	"reflect-equal-comparable":  "reflect.DeepEqual on comparable types (or slices/maps of comparable\nelements) can be replaced with ==, slices.Equal, or maps.Equal.",
-	"exponential-recursion":     "A function makes 2+ unmemoized recursive self-calls in one expression\n(potential O(2^N)). Add memoization or dynamic programming.",
-	"json-roundtrip-clone":      "Marshaling and immediately unmarshaling JSON on the same type to clone a\nvalue is slow and allocation-heavy. Write a direct copy helper.",
-	"map-bool-set":              "A local map[K]bool set that only ever assigns true can use map[K]struct{}\nto eliminate per-entry value-byte storage overhead.",
+	"unused-file":                "A file is unused when no entry point can reach its package by\nimport. Entry points are main packages and --root config entries.",
+	"unused-export":              "An export is unused when no other package references it. Entry\npackages keep their exports by default, because a host or a plugin\nreads them by path.",
+	"unused-unexported":          "An unexported symbol is unused when nothing in its own package\nreads it. Interface implementations and used interfaces keep their\nmethods.",
+	"unused-type":                "A declared type is unused when nothing in the project references it.",
+	"unused-field":               "A struct field is unused when code never reads or writes it, and no\nreflect-based marshal reaches this type through a struct tag.",
+	"unused-method":              "A method is unused when nothing calls it and no used interface or\nimplementor keeps it alive.",
+	"unused-constant":            "A package-level constant is unused when nothing references it.",
+	"unused-variable":            "A package-level variable is unused when nothing references it.",
+	"unused-dependency":          "A dependency is unused when no file imports it. Test-only imports\ncount as used in non-production runs.",
+	"unused-test-dependency":     "A dependency is only imported from _test.go files and never from\nproduction code.",
+	"unlisted-dependency":        "An import is unlisted when its module path does not appear in any\ngo.mod require of the project.",
+	"unresolved-import":          "An import is unresolved when go list cannot find it. Generate it,\nvendor it, or add it to ignoreUnresolvedImports.",
+	"duplicate-export":           "Multiple packages export identically named symbols (off by default in Go).",
+	"private-type-leak":          "An exported function, method, or variable exposes an unexported type\nin its public signature.",
+	"deprecated-export-in-use":   "An exported symbol marked Deprecated: in its doc comment is still\nreferenced by live callers.",
+	"circular-dependency":        "A package cycle forms when A imports B and B imports A (possibly\nthrough more packages). Go itself rejects import cycles between\npackages in one module; cycles across workspaces still block\nindependent builds.",
+	"package-cycle":              "Two or more workspace modules or packages import each other in a cycle.",
+	"boundary-violation":         "A boundary violation crosses an architecture zone rule you defined\nin boundaries.",
+	"policy-violation":           "A file or call violates a configured architecture rule-pack policy.",
+	"deep-import":                "A deep import bypasses a top-level package root to import a nested\nsubpackage directly.",
+	"complexity-finding":         "A function exceeds the cyclomatic or cognitive ceiling. Split the\ndecision logic into named helpers.",
+	"complexity-cyclomatic":      "A function exceeds the configured maxCyclomatic branching threshold.",
+	"complexity-cognitive":       "A function exceeds the configured maxCognitive nesting/control-flow threshold.",
+	"complexity-crap":            "A function exceeds the CRAP (Change Risk Anti-Patterns) threshold\ncombining cyclomatic complexity and lack of test coverage.",
+	"complexity-file-lines":      "A file exceeds the configured maxFileLines ceiling.",
+	"large-function":             "A function exceeds the configured maxUnitSize line count.",
+	"large-file":                 "A source file exceeds the configured maxFileLines size limit.",
+	"duplicated-code":            "Identical or structurally equivalent code blocks appear in multiple\nlocations. Extract a shared helper.",
+	"coverage-gap":               "Runtime files or exported symbols have no dependency path from any\n_test.go file.",
+	"stale-suppression":          "A goose-ignore comment no longer matches any finding. Delete it.",
+	"require-suppression-reason": "Every goose-ignore suppression comment must include a \" -- reason\"\nexplanation when require-suppression-reason is enabled.",
+	"missing-suppression-reason": "A goose-ignore comment is missing a trailing \" -- reason\" rationale.",
+	"write-only-field":           "A struct field is initialized or assigned but never read anywhere in\nthe project.",
+	"write-only-variable":        "A package-level variable is assigned to but never read.",
+	"can-be-unexported":          "An exported symbol is only referenced within its own declaring\npackage and can be unexported to shrink the package API.",
+	"unused-interface-method":    "An explicit method on a live interface has zero call sites across\nthe project.",
+	"unused-parameter":           "A function or method parameter is never read inside its body.",
+	"unused-receiver":            "A named method receiver is never referenced inside the method body.",
+	"struct-padding":             "A struct wastes memory on alignment padding; reordering its fields\nby alignment shrinks its 64-bit size.",
+	"nil-error-interface":        "A typed nil pointer is returned as an error interface, producing a\nnon-nil error interface value (err != nil is true).",
+	"context-leak":               "context.WithCancel, WithTimeout, or WithDeadline is called without\ncalling the returned CancelFunc on all paths.",
+	"defer-in-loop":              "A defer statement inside a for/range loop delays resource cleanup\nuntil the enclosing function returns.",
+	"unclosed-body":              "An *http.Response.Body or *sql.Rows result is never closed.",
+	"copylocks":                  "A sync primitive (Mutex, RWMutex, WaitGroup, Once, Cond, Map, Pool)\nis copied by value.",
+	"security-sink":              "A dynamically constructed command, SQL query, or insecure TLS\nconfiguration reaches a dangerous execution sink.",
+	"secret-in-code":             "A hardcoded private key, API token, or secret credential literal\nappears in source code.",
+	"feature-flag":               "A feature flag check via SDK call or environment variable prefix was\ndetected.",
+	"stale-feature-flag":         "A feature flag check matches a stale feature flag configuration.",
+	"diverged-clone-sibling":     "One instance of a duplicated code block was modified in the diff\nwhile its clone sibling was left untouched.",
+	"added-suppression":          "A new goose-ignore suppression comment was introduced in the diff.",
+	"weakened-tests":             "A test file added a Skip call or removed test assertions in the diff.",
+	"test-only-branch":           "Production code introduced a runtime branch conditioned on running under go test.",
+	"added-dependency":           "A new direct module dependency was added to go.mod in the diff.",
+	"linear-search-in-loop":      "A slice is linearly scanned inside an outer loop (O(N*M)). Pre-index the\nslice into a map[T]struct{} or map[K]V outside the loop.",
+	"slice-prepend-in-loop":      "Prepending to a slice inside a loop copies all elements each iteration\n(O(N^2)). Append normally and call slices.Reverse after the loop.",
+	"slice-queue-shift":          "Popping from the front of a slice in a loop either shifts O(N) elements\neach iteration or leaks the backing array when combined with append.\nUse a ring buffer or head-index cursor.",
+	"sort-in-loop":               "Sorting an outer slice inside a loop runs in O(N^2 log N). Sort once\nafter the loop or maintain a container/heap.",
+	"sort-for-extremum":          "Sorting a slice only to read [0] or [len-1] costs O(N log N) instead of\nO(N) via slices.Min / slices.Max.",
+	"string-concat-in-loop":      "Concatenating a string with += inside a loop reallocates and copies the\nwhole string each iteration (O(N^2)). Use strings.Builder.",
+	"compile-in-loop":            "Compiling a regexp or template inside a loop repeats compilation on every\niteration. Hoist it to a package var or before the loop.",
+	"unpreallocated-collection":  "A slice or map populated unconditionally over a known-size range lacks\ninitial capacity. Use make([]T, 0, len(src)) or make(map[K]V, len(src)).",
+	"bytes-string-conv-in-loop":  "Converting []byte to string (or vice versa) to call strings.*/bytes.*\ninside a loop allocates every iteration. Call the matching bytes/strings API.",
+	"bad-sync-pool":              "Passing a non-pointer to sync.Pool.Put allocates on every Put (interface\nboxing), or pooling a growable buffer without checking Cap() leaks memory.",
+	"range-val-copy":             "Ranging by value over elements >= 128 bytes copies the full struct on\nevery iteration. Iterate by index instead.",
+	"rwmutex-never-rlocked":      "A sync.RWMutex is exclusively locked but RLock is never called anywhere\nin the project. Replace with sync.Mutex.",
+	"lock-held-across-io":        "Blocking network, database, command, or Sleep calls are executed while a\nmutex lock is held, serializing concurrent goroutines.",
+	"unbounded-goroutine-loop":   "Spawning a goroutine per item in a range loop without a semaphore or\nerrgroup.SetLimit risks unbounded memory and FD exhaustion.",
+	"reflect-equal-comparable":   "reflect.DeepEqual on comparable types (or slices/maps of comparable\nelements) can be replaced with ==, slices.Equal, or maps.Equal.",
+	"exponential-recursion":      "A function makes 2+ unmemoized recursive self-calls in one expression\n(potential O(2^N)). Add memoization or dynamic programming.",
+	"json-roundtrip-clone":       "Marshaling and immediately unmarshaling JSON on the same type to clone a\nvalue is slow and allocation-heavy. Write a direct copy helper.",
+	"map-bool-set":               "A local map[K]bool set that only ever assigns true can use map[K]struct{}\nto eliminate per-entry value-byte storage overhead.",
 }
 
 func runExplain(ctx context.Context, f *Flags) int {
@@ -2121,11 +2164,33 @@ func runExplain(ctx context.Context, f *Flags) int {
 		fmt.Println(strings.Join(names, "\n"))
 		return 0
 	}
-	if text, ok := explanations[topic]; ok {
-		fmt.Printf("goose: %s\n\n%s\n\n%s\n", topic, text, report.DocLink(topic))
+	if key, text, ok := lookupExplanation(topic); ok {
+		fmt.Printf("goose: %s\n\n%s\n\n%s\n", key, text, report.DocLink(key))
 		return 0
 	}
 	return unknownError("issue type " + topic)
+}
+
+func lookupExplanation(topic string) (string, string, bool) {
+	candidates := []string{
+		topic,
+		report.Singular(topic),
+		config.CanonicalRule(topic),
+		report.Singular(config.CanonicalRule(topic)),
+	}
+	// Handle irregular canonical rule -> explanation key mappings.
+	if topic == "secrets-in-code" || config.CanonicalRule(topic) == "secrets-in-code" {
+		candidates = append(candidates, "secret-in-code")
+	}
+	if topic == "deprecated-exports-in-use" || config.CanonicalRule(topic) == "deprecated-exports-in-use" {
+		candidates = append(candidates, "deprecated-export-in-use")
+	}
+	for _, k := range candidates {
+		if text, ok := explanations[k]; ok {
+			return k, text, true
+		}
+	}
+	return "", "", false
 }
 
 func runInit(ctx context.Context, f *Flags) int {
