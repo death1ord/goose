@@ -214,6 +214,7 @@ type FileFacts struct {
 	PkgPath      string
 	PkgName      string
 	InTest       bool
+	Generated    bool
 	Loc          int
 	Entities     []Key
 	Imports      []ImportInfo

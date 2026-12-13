@@ -822,7 +822,7 @@ func HealthMarkdown(v HealthView) string {
 }
 
 func healthDocLink(sec string) string {
-	return "https://github.com/rf/goose/blob/main/docs/explanations/health.md#" + sec
+	return "https://github.com/death1ord/goose/blob/main/docs/explanations/health.md#" + sec
 }
 
 func green(on bool) string {

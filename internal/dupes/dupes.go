@@ -211,7 +211,7 @@ func Detect(proj *facts.Project, opts Options) *Result {
 func buildIndex(proj *facts.Project, opts Options) *index {
 	idx := &index{}
 	for _, ff := range sortedFiles(proj) {
-		if opts.Ignore != nil && opts.Ignore(ff.Rel) || strings.TrimSpace(ff.Src) == "" {
+		if ff.Generated || (opts.Ignore != nil && opts.Ignore(ff.Rel)) || strings.TrimSpace(ff.Src) == "" {
 			continue
 		}
 		fi := len(idx.files)

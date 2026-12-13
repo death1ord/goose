@@ -1520,7 +1520,7 @@ func dupesHuman(top, _ int, _ string, stats dupes.Stats, groups []dupes.Group, b
 			}
 		}
 		b.WriteString("\n  Identical token blocks detected via suffix-array analysis.\n")
-		b.WriteString("  https://github.com/rf/goose/blob/main/docs/explanations/duplication.md\n")
+		b.WriteString("  https://github.com/death1ord/goose/blob/main/docs/explanations/duplication.md\n")
 		if omitted > 0 {
 			fmt.Fprintf(&b, "  ... and %d more clone groups\n", omitted)
 		}

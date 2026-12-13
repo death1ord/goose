@@ -112,7 +112,7 @@ func Run(a *Analysis) *Result {
 		if !deadPkg[ff.PkgPath] {
 			continue
 		}
-		if a.IgnoreFindings(ff.Rel) {
+		if a.skipFindings(ff) {
 			continue
 		}
 		if a.suppressedAt(ff.Path, 0, "unused-file") {
@@ -150,7 +150,7 @@ func Run(a *Analysis) *Result {
 		if e.TestFile && a.Opts.Production {
 			continue
 		}
-		if a.IgnoreFindings(ff.Rel) {
+		if a.skipFindings(ff) {
 			continue
 		}
 		if live[e.Key] {
@@ -821,7 +821,7 @@ func (r *Result) runDeprecatedExports(a *Analysis) {
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if ff == nil || a.IgnoreFindings(ff.Rel) {
+		if a.skipFindings(ff) {
 			continue
 		}
 		sev := a.Cfg.RuleSeverity(rule, ff.Rel)
@@ -873,7 +873,7 @@ func (r *Result) runPrivateTypeLeaks(a *Analysis) {
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if ff == nil || a.IgnoreFindings(ff.Rel) {
+		if a.skipFindings(ff) {
 			continue
 		}
 		sev := a.Cfg.RuleSeverity(rule, ff.Rel)
@@ -1008,7 +1008,7 @@ func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool) {
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if ff == nil || a.IgnoreFindings(ff.Rel) {
+		if a.skipFindings(ff) {
 			continue
 		}
 		switch e.Kind {
@@ -1112,7 +1112,7 @@ func (r *Result) runCanBeUnexported(a *Analysis, live map[facts.Key]bool, entrie
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if ff == nil || a.IgnoreFindings(ff.Rel) || a.isPublicPackage(e.PkgPath, ff.Rel) {
+		if a.skipFindings(ff) || a.isPublicPackage(e.PkgPath, ff.Rel) {
 			continue
 		}
 		sev := a.Cfg.RuleSeverity(rule, ff.Rel)
@@ -1174,7 +1174,7 @@ func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool,
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if ff == nil || a.IgnoreFindings(ff.Rel) || (e.Exported && a.isPublicPackage(e.PkgPath, ff.Rel)) {
+		if a.skipFindings(ff) || (e.Exported && a.isPublicPackage(e.PkgPath, ff.Rel)) {
 			continue
 		}
 		for _, mKey := range a.Proj.InterfaceMethods[e.Key] {
@@ -1200,7 +1200,7 @@ func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool,
 				continue
 			}
 			mff := a.Proj.Files[me.File]
-			if mff == nil || a.IgnoreFindings(mff.Rel) {
+			if a.skipFindings(mff) {
 				continue
 			}
 			sev := a.Cfg.RuleSeverity(rule, mff.Rel)
@@ -1235,7 +1235,7 @@ func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]boo
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if ff == nil || a.IgnoreFindings(ff.Rel) {
+		if a.skipFindings(ff) {
 			continue
 		}
 		hasContractUse := false
@@ -1305,7 +1305,7 @@ func (r *Result) runStructPadding(a *Analysis, live map[facts.Key]bool) {
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if ff == nil || a.IgnoreFindings(ff.Rel) {
+		if a.skipFindings(ff) {
 			continue
 		}
 		sev := a.Cfg.RuleSeverity(rule, ff.Rel)
@@ -1335,7 +1335,7 @@ func (r *Result) runGoIssues(a *Analysis) {
 		if ff.InTest && a.Opts.Production {
 			continue
 		}
-		if a.Proj.SkippedFiles[ff.Rel] || a.IgnoreFindings(ff.Rel) {
+		if a.Proj.SkippedFiles[ff.Rel] || a.skipFindings(ff) {
 			continue
 		}
 		seenOcc := map[string]int{}
@@ -1401,7 +1401,7 @@ func (r *Result) runFeatureFlags(a *Analysis) {
 		}
 	}
 	for _, ff := range sortedFiles(a.Proj) {
-		if (ff.InTest && a.Opts.Production) || a.Proj.SkippedFiles[ff.Rel] || a.IgnoreFindings(ff.Rel) {
+		if (ff.InTest && a.Opts.Production) || a.Proj.SkippedFiles[ff.Rel] || a.skipFindings(ff) {
 			continue
 		}
 		seenFlagOcc := map[string]int{}
@@ -1494,7 +1494,7 @@ func matchesStaleFlag(flagName string, patterns []string) bool {
 func (r *Result) runSuppressions(a *Analysis) {
 	if a.Cfg.RuleSeverity("stale-suppressions", "") != config.Off {
 		for _, ff := range sortedFiles(a.Proj) {
-			if ff.InTest && a.Opts.Production {
+			if (ff.InTest && a.Opts.Production) || a.skipFindings(ff) {
 				continue
 			}
 			for _, s := range ff.Suppressions {
@@ -1519,6 +1519,9 @@ func (r *Result) runSuppressions(a *Analysis) {
 	}
 	if a.Cfg.RuleSeverity("require-suppression-reason", "") != config.Off {
 		for _, ff := range sortedFiles(a.Proj) {
+			if a.skipFindings(ff) {
+				continue
+			}
 			for _, s := range ff.Suppressions {
 				if s.Kind == "end" || s.HasReason {
 					continue
@@ -1559,6 +1562,13 @@ func (a *Analysis) IgnoreFindings(rel string) bool {
 		return false
 	}
 	return a.ignoreFindingsMatcher.Match(rel)
+}
+
+// skipFindings reports whether findings declared in ff should be suppressed
+// (nil file, Go-standard generated file, or matching ignoreFindings globs).
+// Unlike ignoreUseSite, generated files still credit symbols they reference.
+func (a *Analysis) skipFindings(ff *facts.FileFacts) bool {
+	return ff == nil || ff.Generated || a.IgnoreFindings(ff.Rel)
 }
 
 func (a *Analysis) ignoreUseSite(absPath string) bool {

@@ -224,7 +224,9 @@ func (b *builder) collectFile(e *loader.FileEntry) {
 		for _, decl := range e.Syntax.Decls {
 			b.collectDeclSyntax(e, ff, decl)
 		}
-		b.collectGoIssues(e, ff)
+		if !ff.Generated {
+			b.collectGoIssues(e, ff)
+		}
 		return
 	}
 	for _, decl := range e.Syntax.Decls {
@@ -235,8 +237,10 @@ func (b *builder) collectFile(e *loader.FileEntry) {
 			b.collectGenDecl(e, ff, d, info)
 		}
 	}
-	b.collectGoIssues(e, ff)
-	b.collectPerfIssues(e, ff)
+	if !ff.Generated {
+		b.collectGoIssues(e, ff)
+		b.collectPerfIssues(e, ff)
+	}
 }
 
 var (
@@ -250,6 +254,7 @@ func (b *builder) collectFileTrivia(e *loader.FileEntry, ff *FileFacts) {
 	if e.Syntax == nil {
 		return
 	}
+	ff.Generated = ast.IsGenerated(e.Syntax)
 	for _, cg := range e.Syntax.Comments {
 		for _, c := range cg.List {
 			trim := strings.TrimSpace(c.Text)
@@ -1201,12 +1206,16 @@ func (b *builder) creditRecurse(t types.Type, viaPkg string, seen map[*types.Nam
 	}
 }
 
-// creditStructFields records a reflective use of every exported field.
+// creditStructFields records a reflective use of every exported field not
+// explicitly excluded by struct tags (e.g. `json:"-"`).
 func (b *builder) creditStructFields(st *types.Struct, viaPkg string) {
 	b.proj.ReflectivePkgs[viaPkg] = true
 	for i := 0; i < st.NumFields(); i++ {
 		fld := st.Field(i)
 		if !fld.Exported() {
+			continue
+		}
+		if isTagExcluded(st.Tag(i)) {
 			continue
 		}
 		if key, ok := b.resolveObjKey(fld); ok {
@@ -1518,6 +1527,28 @@ func parseTagNames(tag string) []string {
 		}
 	}
 	return out
+}
+
+// isTagExcluded reports whether a struct field's tag explicitly excludes the
+// field from serialization (`json:"-"`, `yaml:"-"`, etc.) and declares no
+// active serialization tag.
+func isTagExcluded(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	matches := structTagRe.FindAllStringSubmatch(tag, -1)
+	if len(matches) == 0 {
+		return false
+	}
+	sawDash := false
+	for _, m := range matches {
+		if m[2] == "-" {
+			sawDash = true
+			continue
+		}
+		return false
+	}
+	return sawDash
 }
 
 func countLines(data []byte) int {

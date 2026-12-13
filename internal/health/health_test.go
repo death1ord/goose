@@ -192,3 +192,19 @@ func TestCoverageMatchFilesAndFilePercent(t *testing.T) {
 		t.Errorf("FilePercent on nil coverage should return nil")
 	}
 }
+
+func TestSortedFilesSkipsGeneratedAndHealthIgnore(t *testing.T) {
+	proj := &facts.Project{
+		Files: map[string]*facts.FileFacts{
+			"/a.go":      {Path: "/a.go", Rel: "a.go"},
+			"/gen.pb.go": {Path: "/gen.pb.go", Rel: "gen.pb.go", Generated: true},
+			"/legacy.go": {Path: "/legacy.go", Rel: "legacy/old.go"},
+		},
+	}
+	cfg := config.Defaults()
+	cfg.Health.Ignore = []string{"legacy/**"}
+	got := sortedFiles(Input{Facts: proj, Cfg: cfg})
+	if len(got) != 1 || got[0].Rel != "a.go" {
+		t.Fatalf("expected only a.go after filtering generated + health.ignore, got %+v", got)
+	}
+}

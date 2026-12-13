@@ -596,15 +596,19 @@ func (r *Result) coverageOf(in Input, rel string, e *facts.Entity) float64 {
 }
 
 func sortedFiles(in Input) []*facts.FileFacts {
-	out := append([]*facts.FileFacts(nil), in.Facts.NonTestFiles()...)
-	if in.Subset != nil {
-		var kept []*facts.FileFacts
-		for _, ff := range out {
-			if in.Subset[ff.Rel] {
-				kept = append(kept, ff)
-			}
+	raw := in.Facts.NonTestFiles()
+	out := make([]*facts.FileFacts, 0, len(raw))
+	for _, ff := range raw {
+		if ff.Generated {
+			continue
 		}
-		out = kept
+		if in.Cfg != nil && len(in.Cfg.Health.Ignore) > 0 && matchAny(in.Cfg.Health.Ignore, ff.Rel) {
+			continue
+		}
+		if in.Subset != nil && !in.Subset[ff.Rel] {
+			continue
+		}
+		out = append(out, ff)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Rel < out[j].Rel })
 	return out

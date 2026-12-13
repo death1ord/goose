@@ -95,8 +95,17 @@ func Fingerprint(kind, path string, identity ...string) string {
 	return "dc1:" + kind + ":" + hex.EncodeToString(sum[:8])
 }
 
+var pluralOverrides = map[string]string{
+	"copylocks":     "copylocks",
+	"file-lines":    "file-lines",
+	"coverage-gaps": "coverage-gaps",
+}
+
 // Plural renders the JSON section key for a finding kind.
 func Plural(kind string) string {
+	if p, ok := pluralOverrides[kind]; ok {
+		return p
+	}
 	if strings.HasSuffix(kind, "s") {
 		return kind + "es"
 	}
@@ -108,6 +117,9 @@ func Plural(kind string) string {
 
 // Singular renders the finding kind from a section key, when ambiguous.
 func Singular(section string) string {
+	if _, ok := pluralOverrides[section]; ok {
+		return section
+	}
 	if strings.HasSuffix(section, "ies") {
 		return strings.TrimSuffix(section, "ies") + "y"
 	}
@@ -146,5 +158,5 @@ func identityOf(f *Finding) string {
 
 // DocLink returns the documentation link shown under a human section.
 func DocLink(kind string) string {
-	return "https://github.com/rf/goose/blob/main/docs/explanations/dead-code.md#" + strings.ReplaceAll(kind, " ", "-")
+	return "https://github.com/death1ord/goose/blob/main/docs/explanations/dead-code.md#" + strings.ReplaceAll(kind, " ", "-")
 }

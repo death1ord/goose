@@ -78,9 +78,8 @@ func computeCoverageGaps(p *facts.Project, cfg *config.Config) *CoverageGaps {
 		}
 	}
 	sort.Strings(queue)
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
 		ff := p.Files[cur]
 		if ff == nil {
 			continue
@@ -107,7 +106,10 @@ func computeCoverageGaps(p *facts.Project, cfg *config.Config) *CoverageGaps {
 	var exports []UntestedExport
 	runtimeFiles, covered := 0, 0
 	for _, ff := range sortedProjectFiles(p) {
-		if ff.InTest || len(ff.Entities) == 0 {
+		if ff.InTest || ff.Generated || len(ff.Entities) == 0 {
+			continue
+		}
+		if cfg != nil && len(cfg.Health.Ignore) > 0 && matchAny(cfg.Health.Ignore, ff.Rel) {
 			continue
 		}
 		if cfg.RuleSeverity("coverage-gaps", ff.Rel) == config.Off {

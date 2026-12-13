@@ -76,11 +76,16 @@ func TestPluralAndSingular(t *testing.T) {
 		"package-cycle":       "package-cycles",
 		"circular-dependency": "circular-dependencies",
 		"boundary-violation":  "boundary-violations",
+		"copylocks":           "copylocks",
+		"file-lines":          "file-lines",
 	}
 	for in, want := range cases {
 		if got := Plural(in); got != want {
 			t.Errorf("Plural(%q)=%q want %q", in, got, want)
 		}
+	}
+	if got := Singular("copylocks"); got != "copylocks" {
+		t.Errorf("Singular copylocks = %q", got)
 	}
 	if got := Singular("circular-dependencies"); got != "circular-dependency" {
 		t.Errorf("Singular = %q", got)
