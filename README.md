@@ -1,5 +1,7 @@
 # goose
 
+[![CI](https://github.com/death1ord/goose/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/death1ord/goose/actions/workflows/ci.yml)
+
 Codebase intelligence for Go. `goose` analyzes a Go module — its package
 graph, symbols, complexity, duplication, and architecture — and reports dead
 code, hot spots, boundary violations, and a health score, with the same
