@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -329,19 +330,23 @@ func (a *Analysis) bannedCalls(pack *RulePack, rl *PackRule, sev config.Severity
 		if !inZone(ff.Rel) {
 			continue
 		}
-		a.walkCalls(ff, func(name string, line, col int) {
-			match := rl.callSet[name]
-			if !match {
-				// wildcard like "os.*"
-				if i := strings.Index(name, "."); i > 0 {
-					match = rl.callSet[name[:i]+".*"]
+		a.walkCalls(ff, func(candidates []string, line, col int) {
+			matchedName := ""
+			for _, name := range candidates {
+				if rl.callSet[name] {
+					matchedName = name
+					break
+				}
+				if i := strings.Index(name, "."); i > 0 && rl.callSet[name[:i]+".*"] {
+					matchedName = name
+					break
 				}
 			}
-			if !match {
+			if matchedName == "" {
 				return
 			}
 			rel := ff.Rel
-			msg := policyMessage(rl, fmt.Sprintf("call %s", name))
+			msg := policyMessage(rl, fmt.Sprintf("call %s", matchedName))
 			out = append(out, &report.Finding{
 				Kind: "policy-violation", Rule: "policy-violation",
 				Path: rel, Line: line, Col: col,
@@ -349,7 +354,7 @@ func (a *Analysis) bannedCalls(pack *RulePack, rl *PackRule, sev config.Severity
 				Severity: sev,
 				ID:       report.Fingerprint("policy-violation", rel, pack.Name+"/"+rl.ID, fmt.Sprint(line)),
 				Extra: map[string]any{
-					"pack": pack.Name, "rule_id": rl.ID, "matched": name,
+					"pack": pack.Name, "rule_id": rl.ID, "matched": matchedName,
 					"rule":    "policy-violation:" + pack.Name + "/" + rl.ID,
 					"message": msg,
 				},
@@ -377,12 +382,29 @@ func (a *Analysis) syntaxTree(ff *facts.FileFacts) *ast.File {
 	return tree
 }
 
-// walkCalls visits every call expression in a file, resolving the callee to a
-// selector name like "os.Exit" or a bare name like "eval".
-func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(name string, line, col int)) {
+// walkCalls visits every call expression in a file, returning candidate callee
+// names including resolved import aliases and dot imports (e.g., `import f "fmt"`
+// with `f.Println` yields both "fmt.Println" and "f.Println").
+func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(candidates []string, line, col int)) {
 	tree := a.syntaxTree(ff)
 	if tree == nil {
 		return
+	}
+	aliasToPkg := map[string]string{}
+	var dotPkgs []string
+	for _, imp := range ff.Imports {
+		if imp.Blank {
+			continue
+		}
+		if imp.Dot {
+			dotPkgs = append(dotPkgs, imp.Path)
+			continue
+		}
+		local := imp.Name
+		if local == "" {
+			local = path.Base(imp.Path)
+		}
+		aliasToPkg[local] = imp.Path
 	}
 	fset := a.Proj.Fset
 	ast.Inspect(tree, func(n ast.Node) bool {
@@ -390,20 +412,39 @@ func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(name string, line, col
 		if !ok {
 			return true
 		}
-		var name string
+		var candidates []string
+		addCand := func(s string) {
+			if s == "" {
+				return
+			}
+			for _, ex := range candidates {
+				if ex == s {
+					return
+				}
+			}
+			candidates = append(candidates, s)
+		}
 		switch callee := ce.Fun.(type) {
 		case *ast.SelectorExpr:
 			if id, ok := callee.X.(*ast.Ident); ok {
-				name = id.Name + "." + callee.Sel.Name
+				if pkgPath, ok := aliasToPkg[id.Name]; ok {
+					addCand(path.Base(pkgPath) + "." + callee.Sel.Name)
+					addCand(pkgPath + "." + callee.Sel.Name)
+				}
+				addCand(id.Name + "." + callee.Sel.Name)
 			}
 		case *ast.Ident:
-			name = callee.Name
+			for _, dp := range dotPkgs {
+				addCand(path.Base(dp) + "." + callee.Name)
+				addCand(dp + "." + callee.Name)
+			}
+			addCand(callee.Name)
 		}
-		if name == "" {
+		if len(candidates) == 0 {
 			return true
 		}
 		pos := fset.Position(ce.Pos())
-		fn(name, pos.Line, pos.Column-1)
+		fn(candidates, pos.Line, pos.Column-1)
 		return true
 	})
 }
