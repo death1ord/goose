@@ -1104,6 +1104,10 @@ func runHealth(ctx context.Context, f *Flags) int {
 		fmt.Fprintln(os.Stderr, "goose:", err)
 		return 2
 	}
+	if err := applyPprofToHealth(f, cfg.Root, res); err != nil {
+		fmt.Fprintln(os.Stderr, "goose:", err)
+		return 2
+	}
 	own, err := buildOwnership(f, ec, cfg)
 	if err != nil {
 		if _, isUsage := err.(ErrUsage); isUsage {
@@ -1312,9 +1316,7 @@ func buildHealthView(f *Flags, cfg *config.Config, opts health.Options, res *hea
 
 func emitHealthOutput(f *Flags, cfg *config.Config, opts health.Options, res *health.Result, view report.HealthView, own *report.Ownership, groupBodies map[string]*health.Result, groupOrder []string, groupOwners map[string][]string, groupFilter *report.GroupFilter, trend *health.Trend) int {
 	if f.SarifFile != "" {
-		sdoc := report.HealthDoc(view)
-		_ = applyPprofWeighting(f, cfg.Root, sdoc)
-		writeSarifSidecar(f, sdoc, cfg.Root)
+		writeSarifSidecar(f, report.HealthDoc(view), cfg.Root)
 	}
 	switch f.Format {
 	case "json":
@@ -1350,10 +1352,6 @@ func emitHealthOutput(f *Flags, cfg *config.Config, opts health.Options, res *he
 		writeOutput(f, report.HealthHuman(view))
 	default:
 		doc := report.HealthDoc(view)
-		if err := applyPprofWeighting(f, cfg.Root, doc); err != nil {
-			fmt.Fprintln(os.Stderr, "goose:", err)
-			return 2
-		}
 		if trend != nil {
 			doc.Envelope["health_trend"] = trend
 		}
@@ -1801,9 +1799,9 @@ func shouldIncludeEngine(f *Flags, name string) bool {
 	return false
 }
 
-func applyPprofWeighting(f *Flags, root string, doc *report.Doc) error {
-	if len(f.PprofFiles) == 0 || doc == nil {
-		return nil
+func loadMergedPprof(f *Flags, root string) (*pprof.Profile, error) {
+	if len(f.PprofFiles) == 0 {
+		return nil, nil
 	}
 	var loaded []*pprof.Profile
 	for _, p := range f.PprofFiles {
@@ -1815,15 +1813,49 @@ func applyPprofWeighting(f *Flags, root string, doc *report.Doc) error {
 		}
 		prof, err := pprof.Load(path, root)
 		if err != nil {
-			return fmt.Errorf("cannot load pprof profile %s: %w", p, err)
+			return nil, fmt.Errorf("cannot load pprof profile %s: %w", p, err)
 		}
 		loaded = append(loaded, prof)
 	}
-	merged := pprof.Merge(loaded)
-	if merged == nil {
+	return pprof.Merge(loaded), nil
+}
+
+func applyPprofWeighting(f *Flags, root string, doc *report.Doc) error {
+	if len(f.PprofFiles) == 0 || doc == nil {
 		return nil
 	}
+	merged, err := loadMergedPprof(f, root)
+	if err != nil || merged == nil {
+		return err
+	}
 	merged.AnnotateFindings(doc.Findings, 1.0)
+	return nil
+}
+
+func applyPprofToHealth(f *Flags, root string, res *health.Result) error {
+	if len(f.PprofFiles) == 0 || res == nil {
+		return nil
+	}
+	merged, err := loadMergedPprof(f, root)
+	if err != nil || merged == nil {
+		return err
+	}
+	for i := range res.Findings {
+		hf := &res.Findings[i]
+		sym := hf.Name
+		if sym == "<file>" {
+			sym = ""
+		}
+		flat, cum, ok := merged.Hotness(hf.Path, sym, hf.Line)
+		if !ok || (flat == 0 && cum == 0) {
+			continue
+		}
+		hf.PprofFlatPct = flat
+		hf.PprofCumPct = cum
+		if cum >= 1.0 {
+			hf.HotPath = true
+		}
+	}
 	return nil
 }
 
@@ -2012,6 +2044,7 @@ Run 'goose <command> --help' for command flags. Global flags:
   -c, --config          config file         --quiet       report only
   --fail-on-issues      gate findings       --ci          sarif + fail + quiet
   --changed-since       git ref scope       --baseline    compare to baseline
+  --pprof               pprof profile(s)    --cpu-profile / --mem-profile
   --production          drop test files     --all         run all 4 engines`)
 }
 

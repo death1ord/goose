@@ -32,6 +32,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -50,6 +51,12 @@ type SmallItem struct {
 	Name string
 }
 
+type TreeNode struct {
+	Val   int
+	Left  *TreeNode
+	Right *TreeNode
+}
+
 type BadRW struct {
 	mu sync.RWMutex
 	v  int
@@ -59,6 +66,34 @@ func (b *BadRW) Set(v int) {
 	b.mu.Lock()
 	b.v = v
 	b.mu.Unlock()
+}
+
+type EmbeddedBadRW struct {
+	sync.RWMutex
+	v int
+}
+
+func (b *EmbeddedBadRW) Set(v int) {
+	b.Lock()
+	b.v = v
+	b.Unlock()
+}
+
+type EmbeddedGoodRW struct {
+	sync.RWMutex
+	v int
+}
+
+func (g *EmbeddedGoodRW) Set(v int) {
+	g.Lock()
+	g.v = v
+	g.Unlock()
+}
+
+func (g *EmbeddedGoodRW) Get() int {
+	g.RLock()
+	defer g.RUnlock()
+	return g.v
 }
 
 type GoodRW struct {
@@ -78,7 +113,7 @@ func (g *GoodRW) Get() int {
 	return g.v
 }
 
-// 1. linear-search-in-loop (slices.Contains + nested loop)
+// 1. linear-search-in-loop (slices.Contains + nested range + nested indexed for)
 func BadLinearSearch(a, b []string) int {
 	hits := 0
 	for _, x := range a {
@@ -96,6 +131,19 @@ func BadLinearSearch(a, b []string) int {
 	return hits
 }
 
+func BadIndexedLinearSearch(a, b []string) int {
+	hits := 0
+	for i := 0; i < len(a); i++ {
+		for j := 0; j < len(b); j++ {
+			if a[i] == b[j] {
+				hits++
+				break
+			}
+		}
+	}
+	return hits
+}
+
 // 2. slice-prepend-in-loop
 func BadPrepend(xs []int) []int {
 	var out []int
@@ -105,7 +153,7 @@ func BadPrepend(xs []int) []int {
 	return out
 }
 
-// 3. slice-queue-shift (O(N^2) append shift + backing-array leak)
+// 3. slice-queue-shift (O(N^2) shift, copy shift, backing-array leak, ptr drain vs zeroed pop)
 func BadQueue(q []int) int {
 	total := 0
 	for len(q) > 0 {
@@ -124,6 +172,41 @@ func BadQueueShift(q []int) int {
 	for len(q) > 0 {
 		total += q[0]
 		q = append(q[:0], q[1:]...)
+	}
+	return total
+}
+
+func BadQueueCopyShift(q []int) int {
+	total := 0
+	for len(q) > 0 {
+		total += q[0]
+		copy(q, q[1:])
+		q = q[:len(q)-1]
+	}
+	return total
+}
+
+func BadQueuePtrDrain(q []*SmallItem) int {
+	total := 0
+	for len(q) > 0 {
+		it := q[0]
+		q = q[1:]
+		if it != nil {
+			total += it.ID
+		}
+	}
+	return total
+}
+
+func GoodZeroedQueuePop(q []*SmallItem) int {
+	total := 0
+	for len(q) > 0 {
+		it := q[0]
+		q[0] = nil
+		q = q[1:]
+		if it != nil {
+			total += it.ID
+		}
 	}
 	return total
 }
@@ -166,6 +249,16 @@ func BadCompileInLoop(lines []string) int {
 	for _, l := range lines {
 		re := regexp.MustCompile("^[a-z]+$")
 		if re.MatchString(l) {
+			n++
+		}
+	}
+	return n
+}
+
+func BadCompileInIfInit(lines []string) int {
+	n := 0
+	for _, l := range lines {
+		if ok, _ := regexp.MatchString("^[a-z]+$", l); ok {
 			n++
 		}
 	}
@@ -250,6 +343,13 @@ func BadLockIO(mu *sync.Mutex, url string) {
 	time.Sleep(time.Millisecond)
 }
 
+func BadLockDiskIO(mu *sync.Mutex) []byte {
+	mu.Lock()
+	defer mu.Unlock()
+	b, _ := os.ReadFile("x")
+	return b
+}
+
 func GoodLockFast(mu *sync.Mutex, dst *int) {
 	mu.Lock()
 	*dst++
@@ -299,6 +399,13 @@ func GoodMemoFib(n int, memo map[int]int) int {
 	return memo[n]
 }
 
+func GoodTreeDFS(n *TreeNode) int {
+	if n == nil {
+		return 0
+	}
+	return 1 + GoodTreeDFS(n.Left) + GoodTreeDFS(n.Right)
+}
+
 // 16. json-roundtrip-clone
 func BadJSONClone(in SmallItem) SmallItem {
 	raw, _ := json.Marshal(in)
@@ -319,18 +426,28 @@ func BadMapBoolSet(xs []string) int {
 func main() {
 	var br BadRW
 	br.Set(1)
+	var ebr EmbeddedBadRW
+	ebr.Set(1)
+	var egr EmbeddedGoodRW
+	egr.Set(1)
+	_ = egr.Get()
 	var gr GoodRW
 	gr.Set(1)
 	_ = gr.Get()
 	_ = BadLinearSearch([]string{"a"}, []string{"a"})
+	_ = BadIndexedLinearSearch([]string{"a"}, []string{"a"})
 	_ = BadPrepend([]int{1, 2})
 	_ = BadQueue([]int{1})
 	_ = BadQueueShift([]int{1})
+	_ = BadQueueCopyShift([]int{1})
+	_ = BadQueuePtrDrain([]*SmallItem{{ID: 1}})
+	_ = GoodZeroedQueuePop([]*SmallItem{{ID: 1}})
 	BadSortInLoop([]string{"b", "a"}, 2)
 	_ = BadSortForMin([]int{3, 1, 2})
 	_ = BadStringConcat([]string{"a", "b"})
 	_ = GoodStringBuilder([]string{"a", "b"})
 	_ = BadCompileInLoop([]string{"abc"})
+	_ = BadCompileInIfInit([]string{"abc"})
 	_ = GoodPrecompiledRegexp([]string{"abc"})
 	_, _ = BadUnprealloc([]int{1, 2})
 	_ = BadBytesConvInLoop([][]byte{[]byte("ok")})
@@ -342,6 +459,7 @@ func main() {
 	_ = GenericRange([]int{1, 2})
 	var mu sync.Mutex
 	BadLockIO(&mu, "http://example.com")
+	_ = BadLockDiskIO(&mu)
 	n := 0
 	GoodLockFast(&mu, &n)
 	BadUnboundedGo([]int{1})
@@ -349,6 +467,7 @@ func main() {
 	_ = BadReflectEqual(SmallItem{}, SmallItem{}, []int{1}, []int{1})
 	_ = BadFib(5)
 	_ = GoodMemoFib(5, map[int]int{})
+	_ = GoodTreeDFS(&TreeNode{Val: 1})
 	_ = BadJSONClone(SmallItem{ID: 1})
 	_ = BadMapBoolSet([]string{"a"})
 }
@@ -393,11 +512,39 @@ func main() {
 	for _, f := range res.Findings {
 		sym, _ := f.Extra["symbol"].(string)
 		byKind[f.Kind] = append(byKind[f.Kind], sym)
+		if msg, _ := f.Extra["message"].(string); f.Message != "" && msg == "" {
+			t.Errorf("expected Extra[message] on finding %s (%s)", f.Kind, sym)
+		}
 	}
 
 	for _, want := range allPerfRules {
 		if len(byKind[want]) == 0 {
 			t.Errorf("expected finding for optimization rule %q, got none (all findings: %v)", want, byKind)
+		}
+	}
+
+	// Verify specific audit-v2 true positives were caught.
+	hasSym := func(kind, sym string) bool {
+		for _, s := range byKind[kind] {
+			if s == sym {
+				return true
+			}
+		}
+		return false
+	}
+	for _, req := range []struct {
+		kind string
+		sym  string
+	}{
+		{"compile-in-loop", "BadCompileInIfInit"},
+		{"linear-search-in-loop", "BadIndexedLinearSearch"},
+		{"slice-queue-shift", "BadQueueCopyShift"},
+		{"slice-queue-shift", "BadQueuePtrDrain"},
+		{"lock-held-across-io", "BadLockDiskIO"},
+		{"rwmutex-never-rlocked", "EmbeddedBadRW.RWMutex"},
+	} {
+		if !hasSym(req.kind, req.sym) {
+			t.Errorf("expected finding %s for %s, got %v", req.kind, req.sym, byKind[req.kind])
 		}
 	}
 
@@ -412,7 +559,10 @@ func main() {
 		{"lock-held-across-io", "GoodLockFast"},
 		{"unbounded-goroutine-loop", "GoodBoundedGo"},
 		{"exponential-recursion", "GoodMemoFib"},
+		{"exponential-recursion", "GoodTreeDFS"},
+		{"slice-queue-shift", "GoodZeroedQueuePop"},
 		{"rwmutex-never-rlocked", "GoodRW"},
+		{"rwmutex-never-rlocked", "EmbeddedGoodRW.RWMutex"},
 	} {
 		for _, gotSym := range byKind[bad.kind] {
 			if gotSym == bad.sym {

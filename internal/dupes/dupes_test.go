@@ -1,6 +1,8 @@
 package dupes
 
 import (
+	"math/rand"
+	"sort"
 	"strings"
 	"testing"
 
@@ -273,5 +275,73 @@ func TestDivergedCloneSiblings(t *testing.T) {
 	bothChanged := map[string]bool{"a.go": true, "b.go": true}
 	if got := DivergedCloneSiblings(groups, bothChanged, cfg); len(got) != 0 {
 		t.Errorf("expected 0 findings when all siblings changed, got %d", len(got))
+	}
+}
+
+func TestSuffixArrayMatchesNaive(t *testing.T) {
+	naiveSA := func(s []tok) []int {
+		n := len(s)
+		if n == 0 {
+			return nil
+		}
+		sa := make([]int, n)
+		for i := range sa {
+			sa[i] = i
+		}
+		sort.Slice(sa, func(i, j int) bool {
+			a, b := sa[i], sa[j]
+			for a < n && b < n {
+				if s[a].norm != s[b].norm {
+					return s[a].norm < s[b].norm
+				}
+				a++
+				b++
+			}
+			return a == n && b < n
+		})
+		return sa
+	}
+
+	makeToks := func(vals ...uint64) []tok {
+		out := make([]tok, len(vals))
+		for i, v := range vals {
+			out[i] = tok{norm: v}
+		}
+		return out
+	}
+
+	cases := [][]tok{
+		nil,
+		makeToks(42),
+		makeToks(5, 5),
+		makeToks(5, 5, 5, 5, 5, 5, 5),
+		makeToks(9, 8, 7, 6, 5, 4, 3, 2, 1),
+		makeToks(1, 2, 1, 2, 1, 2, 1, 2, 1),
+		makeToks(1<<62, 3, 1<<62, 3, 1, 1<<62),
+	}
+
+	rng := rand.New(rand.NewSource(12345))
+	for _, alpha := range []int{2, 4, 16, 200} {
+		for tc := 0; tc < 25; tc++ {
+			n := rng.Intn(80) + 1
+			s := make([]tok, n)
+			for i := range s {
+				s[i] = tok{norm: uint64(rng.Intn(alpha)) + 10}
+			}
+			cases = append(cases, s)
+		}
+	}
+
+	for ci, s := range cases {
+		got := suffixArray(s)
+		want := naiveSA(s)
+		if len(got) != len(want) {
+			t.Fatalf("case %d: len mismatch got=%d want=%d", ci, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("case %d (n=%d): mismatch at %d: got=%v want=%v", ci, len(s), i, got, want)
+			}
+		}
 	}
 }

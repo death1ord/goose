@@ -216,16 +216,19 @@ type Result struct {
 
 // Finding is one complexity finding; Exceeded names the breached ceilings.
 type Finding struct {
-	Path       string   `json:"path"`
-	Name       string   `json:"name"`
-	Line       int      `json:"line"`
-	Col        int      `json:"col"`
-	Cyclomatic int      `json:"cyclomatic"`
-	Cognitive  int      `json:"cognitive"`
-	Lines      int      `json:"line_count"`
-	Crap       float64  `json:"crap,omitempty"`
-	Exceeded   []string `json:"exceeded"`
-	Band       string   `json:"band"`
+	Path         string   `json:"path"`
+	Name         string   `json:"name"`
+	Line         int      `json:"line"`
+	Col          int      `json:"col"`
+	Cyclomatic   int      `json:"cyclomatic"`
+	Cognitive    int      `json:"cognitive"`
+	Lines        int      `json:"line_count"`
+	Crap         float64  `json:"crap,omitempty"`
+	Exceeded     []string `json:"exceeded"`
+	Band         string   `json:"band"`
+	PprofFlatPct float64  `json:"pprof_flat_pct,omitempty"`
+	PprofCumPct  float64  `json:"pprof_cum_pct,omitempty"`
+	HotPath      bool     `json:"hot_path,omitempty"`
 }
 
 // FileScore is one file's metric block.

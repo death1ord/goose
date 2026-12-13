@@ -98,11 +98,7 @@ func (b *builder) recordRWMutexCalls(file *ast.File, info *types.Info, fset *tok
 		if method != "Lock" && method != "RLock" && method != "TryRLock" && method != "RLocker" {
 			return true
 		}
-		recvType := info.TypeOf(sel.X)
-		if !isSyncRWMutexType(recvType) {
-			return true
-		}
-		obj := selectorTargetObj(sel.X, info)
+		obj, symName := resolveRWMutexTarget(sel, info)
 		if obj == nil {
 			return true
 		}
@@ -119,11 +115,63 @@ func (b *builder) recordRWMutexCalls(file *ast.File, info *types.Info, fset *tok
 				file:   pos.Filename,
 				line:   pos.Line,
 				col:    pos.Column - 1,
-				symbol: obj.Name(),
+				symbol: symName,
 			}
 		}
 		return true
 	})
+}
+
+// resolveRWMutexTarget returns the types.Object and display symbol for either a
+// direct sync.RWMutex variable/field (`mu.Lock()`, `s.mu.Lock()`) or a promoted
+// call on an embedded sync.RWMutex (`s.Lock()` where `type S struct { sync.RWMutex }`).
+func resolveRWMutexTarget(sel *ast.SelectorExpr, info *types.Info) (types.Object, string) {
+	recvType := info.TypeOf(sel.X)
+	if isSyncRWMutexType(recvType) {
+		if obj := selectorTargetObj(sel.X, info); obj != nil {
+			return obj, obj.Name()
+		}
+		return nil, ""
+	}
+	selection := info.Selections[sel]
+	if selection == nil || selection.Kind() != types.MethodVal {
+		return nil, ""
+	}
+	fn, ok := selection.Obj().(*types.Func)
+	if !ok {
+		return nil, ""
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil || !isSyncRWMutexType(sig.Recv().Type()) {
+		return nil, ""
+	}
+	idx := selection.Index()
+	if len(idx) < 2 {
+		return nil, ""
+	}
+	// Walk embedded field indices (all except the final method index) to find the embedded RWMutex field.
+	curType := derefType(recvType)
+	ownerName := ""
+	if named, ok := types.Unalias(curType).(*types.Named); ok && named.Obj() != nil {
+		ownerName = named.Obj().Name()
+	}
+	var field *types.Var
+	for _, fi := range idx[:len(idx)-1] {
+		st, ok := types.Unalias(curType).Underlying().(*types.Struct)
+		if !ok || fi < 0 || fi >= st.NumFields() {
+			return nil, ""
+		}
+		field = st.Field(fi)
+		curType = derefType(field.Type())
+	}
+	if field == nil || !isSyncRWMutexType(field.Type()) {
+		return nil, ""
+	}
+	sym := field.Name()
+	if ownerName != "" {
+		sym = ownerName + "." + sym
+	}
+	return field, sym
 }
 
 func isSyncRWMutexType(t types.Type) bool {
@@ -262,7 +310,13 @@ func walkStmtsForLoopPerf(stmts []ast.Stmt, lc *loopCtx, fnName string, ff *File
 		}
 		switch s := st.(type) {
 		case *ast.ForStmt:
-			enterLoopNode(s, s.Body, nil, nil, lc, fnName, ff, info, fset)
+			if lc.depth > 0 {
+				if s.Init != nil {
+					inspectStmtInLoop(s.Init, lc, fnName, ff, info, fset)
+				}
+				checkNestedForLinearScan(s, lc, fnName, ff, info, fset)
+			}
+			enterLoopNode(s, s.Body, nil, forInitIterExprs(s.Init), lc, fnName, ff, info, fset)
 		case *ast.RangeStmt:
 			checkRangeValCopy(s, fnName, ff, info, fset)
 			if lc.depth > 0 {
@@ -270,29 +324,11 @@ func walkStmtsForLoopPerf(stmts []ast.Stmt, lc *loopCtx, fnName string, ff *File
 			}
 			enterLoopNode(s, s.Body, s.X, []ast.Expr{s.Key, s.Value}, lc, fnName, ff, info, fset)
 		case *ast.IfStmt:
-			if lc.depth > 0 {
-				inspectExprsInLoop(s.Cond, lc, fnName, ff, info, fset)
-			}
-			walkStmtsForLoopPerf(s.Body.List, lc, fnName, ff, info, fset)
-			if s.Else != nil {
-				walkElseForLoopPerf(s.Else, lc, fnName, ff, info, fset)
-			}
+			walkIfForLoopPerf(s, lc, fnName, ff, info, fset)
 		case *ast.SwitchStmt:
-			if s.Body != nil {
-				for _, cc := range s.Body.List {
-					if cl, ok := cc.(*ast.CaseClause); ok {
-						walkStmtsForLoopPerf(cl.Body, lc, fnName, ff, info, fset)
-					}
-				}
-			}
+			walkSwitchForLoopPerf(s, lc, fnName, ff, info, fset)
 		case *ast.TypeSwitchStmt:
-			if s.Body != nil {
-				for _, cc := range s.Body.List {
-					if cl, ok := cc.(*ast.CaseClause); ok {
-						walkStmtsForLoopPerf(cl.Body, lc, fnName, ff, info, fset)
-					}
-				}
-			}
+			walkTypeSwitchForLoopPerf(s, lc, fnName, ff, info, fset)
 		case *ast.SelectStmt:
 			if s.Body != nil {
 				for _, cc := range s.Body.List {
@@ -309,6 +345,73 @@ func walkStmtsForLoopPerf(stmts []ast.Stmt, lc *loopCtx, fnName string, ff *File
 			}
 		}
 	}
+}
+
+func walkIfForLoopPerf(s *ast.IfStmt, lc *loopCtx, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	if lc.depth > 0 {
+		if s.Init != nil {
+			collectDeclStmtObjs(s.Init, lc.loopDecls, info)
+			inspectStmtInLoop(s.Init, lc, fnName, ff, info, fset)
+		}
+		inspectExprsInLoop(s.Cond, lc, fnName, ff, info, fset)
+	}
+	walkStmtsForLoopPerf(s.Body.List, lc, fnName, ff, info, fset)
+	if s.Else != nil {
+		walkElseForLoopPerf(s.Else, lc, fnName, ff, info, fset)
+	}
+}
+
+func walkSwitchForLoopPerf(s *ast.SwitchStmt, lc *loopCtx, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	if lc.depth > 0 {
+		if s.Init != nil {
+			collectDeclStmtObjs(s.Init, lc.loopDecls, info)
+			inspectStmtInLoop(s.Init, lc, fnName, ff, info, fset)
+		}
+		inspectExprsInLoop(s.Tag, lc, fnName, ff, info, fset)
+	}
+	if s.Body == nil {
+		return
+	}
+	for _, cc := range s.Body.List {
+		cl, ok := cc.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if lc.depth > 0 {
+			for _, expr := range cl.List {
+				inspectExprsInLoop(expr, lc, fnName, ff, info, fset)
+			}
+		}
+		walkStmtsForLoopPerf(cl.Body, lc, fnName, ff, info, fset)
+	}
+}
+
+func walkTypeSwitchForLoopPerf(s *ast.TypeSwitchStmt, lc *loopCtx, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	if lc.depth > 0 {
+		if s.Init != nil {
+			collectDeclStmtObjs(s.Init, lc.loopDecls, info)
+			inspectStmtInLoop(s.Init, lc, fnName, ff, info, fset)
+		}
+		if s.Assign != nil {
+			inspectStmtInLoop(s.Assign, lc, fnName, ff, info, fset)
+		}
+	}
+	if s.Body == nil {
+		return
+	}
+	for _, cc := range s.Body.List {
+		if cl, ok := cc.(*ast.CaseClause); ok {
+			walkStmtsForLoopPerf(cl.Body, lc, fnName, ff, info, fset)
+		}
+	}
+}
+
+func forInitIterExprs(init ast.Stmt) []ast.Expr {
+	as, ok := init.(*ast.AssignStmt)
+	if !ok {
+		return nil
+	}
+	return as.Lhs
 }
 
 func walkElseForLoopPerf(el ast.Stmt, lc *loopCtx, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
@@ -346,10 +449,19 @@ func enterLoopNode(loopStmt ast.Stmt, body *ast.BlockStmt, rangeExpr ast.Expr, i
 			if obj := info.Defs[id]; obj != nil {
 				child.loopIterVars[obj] = true
 				child.loopDecls[obj] = true
+			} else if obj := info.Uses[id]; obj != nil {
+				child.loopIterVars[obj] = true
 			}
 		}
 	}
-	_ = loopStmt
+	if fs, ok := loopStmt.(*ast.ForStmt); ok {
+		if fs.Cond != nil {
+			inspectExprsInLoop(fs.Cond, child, fnName, ff, info, fset)
+		}
+		if fs.Post != nil {
+			inspectStmtInLoop(fs.Post, child, fnName, ff, info, fset)
+		}
+	}
 	walkStmtsForLoopPerf(body.List, child, fnName, ff, info, fset)
 }
 
@@ -465,12 +577,26 @@ func checkSlicePrependInLoop(as *ast.AssignStmt, fnName string, ff *FileFacts, f
 func checkSliceQueueShift(body *ast.BlockStmt, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
 	popped := map[types.Object]token.Pos{}
 	appended := map[types.Object]bool{}
+	zeroed := map[types.Object]bool{}
 	ast.Inspect(body, func(n ast.Node) bool {
 		if _, isLit := n.(*ast.FuncLit); isLit {
 			return false
 		}
+		if call, ok := n.(*ast.CallExpr); ok {
+			checkQueueShiftCall(call, zeroed, fnName, ff, info, fset)
+			return true
+		}
 		as, ok := n.(*ast.AssignStmt)
 		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return true
+		}
+		// Record explicit slot zeroing (`q[0] = nil` / `q[0] = zero`) before reslicing.
+		if idx, ok := as.Lhs[0].(*ast.IndexExpr); ok && isIntLit(idx.Index, "0") {
+			if id, ok := idx.X.(*ast.Ident); ok {
+				if obj := info.Uses[id]; obj != nil {
+					zeroed[obj] = true
+				}
+			}
 			return true
 		}
 		lhsID, ok := as.Lhs[0].(*ast.Ident)
@@ -517,15 +643,99 @@ func checkSliceQueueShift(body *ast.BlockStmt, fnName string, ff *FileFacts, inf
 		return true
 	})
 	for obj, p := range popped {
+		pos := fset.Position(p)
 		if appended[obj] {
-			pos := fset.Position(p)
 			ff.GoIssues = append(ff.GoIssues, GoIssue{
 				Kind: "slice-queue-shift", Rule: "slice-queue-shift",
 				Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
 				Message: fmt.Sprintf("Reslicing %q = %s[1:] in a loop that also appends leaks the backing array indefinitely; use a ring buffer", obj.Name(), obj.Name()),
 			})
+			continue
+		}
+		if !zeroed[obj] && sliceElemHasHeapRef(obj.Type(), nil) {
+			ff.GoIssues = append(ff.GoIssues, GoIssue{
+				Kind: "slice-queue-shift", Rule: "slice-queue-shift",
+				Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
+				Message: fmt.Sprintf("Reslicing pointer/reference slice %q = %s[1:] without zeroing %s[0] retains evicted objects in the backing array; zero %s[0] first or use a ring buffer", obj.Name(), obj.Name(), obj.Name(), obj.Name()),
+			})
 		}
 	}
+}
+
+func checkQueueShiftCall(call *ast.CallExpr, zeroed map[types.Object]bool, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok {
+		return
+	}
+	if id.Name == "copy" && len(call.Args) == 2 {
+		dstID, ok := call.Args[0].(*ast.Ident)
+		if !ok {
+			return
+		}
+		obj := info.Uses[dstID]
+		if obj != nil && isOneSliceOf(call.Args[1], obj, info) {
+			pos := fset.Position(call.Pos())
+			ff.GoIssues = append(ff.GoIssues, GoIssue{
+				Kind: "slice-queue-shift", Rule: "slice-queue-shift",
+				Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
+				Message: fmt.Sprintf("Shifting slice %q front via copy(%s, %s[1:]) inside loop is O(N^2); use a ring buffer or head index", dstID.Name, dstID.Name, dstID.Name),
+			})
+		}
+		return
+	}
+	if id.Name == "clear" && len(call.Args) == 1 {
+		if se, ok := call.Args[0].(*ast.SliceExpr); ok {
+			if baseID, ok := se.X.(*ast.Ident); ok {
+				if obj := info.Uses[baseID]; obj != nil {
+					zeroed[obj] = true
+				}
+			}
+		}
+	}
+}
+
+func sliceElemHasHeapRef(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	sl, ok := types.Unalias(t).Underlying().(*types.Slice)
+	if !ok {
+		return false
+	}
+	return typeHasHeapRef(sl.Elem(), seen)
+}
+
+func typeHasHeapRef(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if seen[t] {
+		return false
+	}
+	switch u := t.(type) {
+	case *types.Pointer, *types.Interface, *types.Map, *types.Chan, *types.Signature:
+		return true
+	case *types.Named:
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		seen[t] = true
+		return typeHasHeapRef(u.Underlying(), seen)
+	case *types.Array:
+		return typeHasHeapRef(u.Elem(), seen)
+	case *types.Struct:
+		if seen == nil {
+			seen = map[types.Type]bool{}
+		}
+		seen[t] = true
+		for i := 0; i < u.NumFields(); i++ {
+			if typeHasHeapRef(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isZeroSliceOf(e ast.Expr, obj types.Object, info *types.Info) bool {
@@ -760,6 +970,118 @@ func checkNestedLinearScan(inner *ast.RangeStmt, lc *loopCtx, fnName string, ff 
 			Message: fmt.Sprintf("Nested linear scan over slice %q inside loop is O(N*M); pre-index %q into a map outside the outer loop", sliceID.Name, sliceID.Name),
 		})
 	}
+}
+
+func checkNestedForLinearScan(inner *ast.ForStmt, lc *loopCtx, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	if inner == nil || inner.Body == nil || inner.Cond == nil {
+		return
+	}
+	idxObj, sliceID, sliceObj := extractIndexedSliceLoop(inner, info)
+	if idxObj == nil || sliceObj == nil || lc.loopDecls[sliceObj] {
+		return
+	}
+	foundMatch := false
+	ast.Inspect(inner.Body, func(n ast.Node) bool {
+		if foundMatch {
+			return false
+		}
+		ifStmt, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		bin, ok := ifStmt.Cond.(*ast.BinaryExpr)
+		if !ok || bin.Op != token.EQL {
+			return true
+		}
+		xInner := exprIndexesSliceWith(bin.X, sliceObj, idxObj, info)
+		yInner := exprIndexesSliceWith(bin.Y, sliceObj, idxObj, info)
+		xOuter := exprUsesOuterIterVar(bin.X, lc.loopIterVars, info)
+		yOuter := exprUsesOuterIterVar(bin.Y, lc.loopIterVars, info)
+		if (xInner && yOuter) || (yInner && xOuter) {
+			foundMatch = true
+		}
+		return !foundMatch
+	})
+	if foundMatch {
+		pos := fset.Position(inner.Pos())
+		ff.GoIssues = append(ff.GoIssues, GoIssue{
+			Kind: "linear-search-in-loop", Rule: "linear-search-in-loop",
+			Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
+			Message: fmt.Sprintf("Nested linear scan over slice %q inside loop is O(N*M); pre-index %q into a map outside the outer loop", sliceID.Name, sliceID.Name),
+		})
+	}
+}
+
+// extractIndexedSliceLoop recognizes `for j := 0; j < len(b); j++` over a slice `b`.
+func extractIndexedSliceLoop(fs *ast.ForStmt, info *types.Info) (types.Object, *ast.Ident, types.Object) {
+	bin, ok := fs.Cond.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.LSS {
+		return nil, nil, nil
+	}
+	idxID, ok := bin.X.(*ast.Ident)
+	if !ok {
+		return nil, nil, nil
+	}
+	idxObj := info.Uses[idxID]
+	if idxObj == nil {
+		return nil, nil, nil
+	}
+	call, ok := bin.Y.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return nil, nil, nil
+	}
+	lenID, ok := call.Fun.(*ast.Ident)
+	if !ok || lenID.Name != "len" {
+		return nil, nil, nil
+	}
+	sliceID, ok := call.Args[0].(*ast.Ident)
+	if !ok {
+		return nil, nil, nil
+	}
+	sliceObj := info.Uses[sliceID]
+	if sliceObj == nil {
+		return nil, nil, nil
+	}
+	if _, isSlice := types.Unalias(sliceObj.Type()).Underlying().(*types.Slice); !isSlice {
+		return nil, nil, nil
+	}
+	return idxObj, sliceID, sliceObj
+}
+
+func exprIndexesSliceWith(expr ast.Expr, sliceObj, idxObj types.Object, info *types.Info) bool {
+	matched := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if matched {
+			return false
+		}
+		ix, ok := n.(*ast.IndexExpr)
+		if !ok {
+			return true
+		}
+		sID, ok1 := ix.X.(*ast.Ident)
+		iID, ok2 := ix.Index.(*ast.Ident)
+		if ok1 && ok2 && info.Uses[sID] == sliceObj && info.Uses[iID] == idxObj {
+			matched = true
+		}
+		return !matched
+	})
+	return matched
+}
+
+func exprUsesOuterIterVar(expr ast.Expr, outerIters map[types.Object]bool, info *types.Info) bool {
+	matched := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if matched {
+			return false
+		}
+		if id, ok := n.(*ast.Ident); ok {
+			if obj := info.Uses[id]; obj != nil && outerIters[obj] {
+				matched = true
+			}
+		}
+		return !matched
+	})
+	return matched
 }
 
 func checkRangeValCopy(rs *ast.RangeStmt, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
@@ -1168,7 +1490,7 @@ func isMutexLockCall(call *ast.CallExpr, info *types.Info) bool {
 	if !ok || (sel.Sel.Name != "Lock" && sel.Sel.Name != "RLock") {
 		return false
 	}
-	return isSyncMutexOrRWMutex(info.TypeOf(sel.X))
+	return isMutexSelector(sel, info)
 }
 
 func isMutexUnlockCall(call *ast.CallExpr, info *types.Info) bool {
@@ -1176,7 +1498,21 @@ func isMutexUnlockCall(call *ast.CallExpr, info *types.Info) bool {
 	if !ok || (sel.Sel.Name != "Unlock" && sel.Sel.Name != "RUnlock") {
 		return false
 	}
-	return isSyncMutexOrRWMutex(info.TypeOf(sel.X))
+	return isMutexSelector(sel, info)
+}
+
+func isMutexSelector(sel *ast.SelectorExpr, info *types.Info) bool {
+	if isSyncMutexOrRWMutex(info.TypeOf(sel.X)) {
+		return true
+	}
+	if selection := info.Selections[sel]; selection != nil && selection.Kind() == types.MethodVal {
+		if fn, ok := selection.Obj().(*types.Func); ok {
+			if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+				return isSyncMutexOrRWMutex(sig.Recv().Type())
+			}
+		}
+	}
+	return false
 }
 
 func isSyncMutexOrRWMutex(t types.Type) bool {
@@ -1203,6 +1539,14 @@ func isBlockingIOCall(pkgPath, name string) bool {
 		return name == "Dial" || name == "DialTimeout" || name == "DialContext"
 	case "os/exec":
 		return name == "Run" || name == "Output" || name == "CombinedOutput"
+	case "os":
+		switch name {
+		case "ReadFile", "WriteFile", "Open", "OpenFile", "Create", "CreateTemp",
+			"Stat", "Lstat", "ReadDir", "Remove", "RemoveAll", "Mkdir", "MkdirAll", "Rename":
+			return true
+		}
+	case "io":
+		return name == "ReadAll" || name == "Copy" || name == "CopyN" || name == "CopyBuffer"
 	case "time":
 		return name == "Sleep"
 	}
@@ -1261,32 +1605,37 @@ func checkExponentialRecursion(fn *ast.FuncDecl, fnName string, ff *FileFacts, i
 	if fnObj == nil {
 		return
 	}
-	// If the function reads from a map or slice (likely memoized or tree traversal
-	// over children slices), skip to avoid false positives.
-	hasCacheOrSliceIndex := false
+	// If the function reads from a map/slice (memoized or slice indexing) or
+	// splits slices (divide-and-conquer like merge sort), skip to avoid false positives.
+	hasCacheOrSliceOp := false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if idx, ok := n.(*ast.IndexExpr); ok {
-			if t := info.TypeOf(idx.X); t != nil {
+		switch x := n.(type) {
+		case *ast.SliceExpr:
+			hasCacheOrSliceOp = true
+		case *ast.IndexExpr:
+			if t := info.TypeOf(x.X); t != nil {
 				switch types.Unalias(t).Underlying().(type) {
 				case *types.Map, *types.Slice:
-					hasCacheOrSliceIndex = true
+					hasCacheOrSliceOp = true
 				}
 			}
 		}
-		return !hasCacheOrSliceIndex
+		return !hasCacheOrSliceOp
 	})
-	if hasCacheOrSliceIndex {
+	if hasCacheOrSliceOp {
 		return
 	}
-	// Look for a single return expression or binary expression invoking fnObj 2+ times
-	// (e.g. `return fib(n-1) + fib(n-2)`).
+	// Look for a single return expression invoking fnObj 2+ times
+	// (e.g. `return fib(n-1) + fib(n-2)`), skipping disjoint tree/AST child
+	// traversals like `walk(n.Left) + walk(n.Right)`.
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		ret, ok := n.(*ast.ReturnStmt)
 		if !ok {
 			return true
 		}
 		for _, res := range ret.Results {
-			if countSelfCalls(res, fnObj, info) >= 2 {
+			calls := collectSelfCalls(res, fnObj, info)
+			if len(calls) >= 2 && !isDisjointChildTraversal(calls, info) {
 				pos := fset.Position(ret.Pos())
 				ff.GoIssues = append(ff.GoIssues, GoIssue{
 					Kind: "exponential-recursion", Rule: "exponential-recursion",
@@ -1300,19 +1649,51 @@ func checkExponentialRecursion(fn *ast.FuncDecl, fnName string, ff *FileFacts, i
 	})
 }
 
-func countSelfCalls(expr ast.Expr, fnObj types.Object, info *types.Info) int {
-	n := 0
+func collectSelfCalls(expr ast.Expr, fnObj types.Object, info *types.Info) []*ast.CallExpr {
+	var calls []*ast.CallExpr
 	ast.Inspect(expr, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
 		if id, ok := call.Fun.(*ast.Ident); ok && info.Uses[id] == fnObj {
-			n++
+			calls = append(calls, call)
 		}
 		return true
 	})
-	return n
+	return calls
+}
+
+// isDisjointChildTraversal returns true when recursive calls descend into
+// distinct pointer/struct/interface child fields (e.g. walk(n.Left) + walk(n.Right)),
+// which visits each tree/AST node once in O(N) rather than O(2^N).
+func isDisjointChildTraversal(calls []*ast.CallExpr, info *types.Info) bool {
+	seenFields := map[string]bool{}
+	for _, c := range calls {
+		selField := ""
+		for _, arg := range c.Args {
+			sel, ok := arg.(*ast.SelectorExpr)
+			if !ok {
+				continue
+			}
+			t := info.TypeOf(sel)
+			if t == nil {
+				continue
+			}
+			switch types.Unalias(t).Underlying().(type) {
+			case *types.Pointer, *types.Interface, *types.Struct:
+				selField = sel.Sel.Name
+			}
+			if selField != "" {
+				break
+			}
+		}
+		if selField == "" || seenFields[selField] {
+			return false
+		}
+		seenFields[selField] = true
+	}
+	return len(seenFields) == len(calls)
 }
 
 func checkJSONRoundtripClone(body *ast.BlockStmt, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {

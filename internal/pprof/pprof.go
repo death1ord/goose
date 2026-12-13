@@ -205,6 +205,9 @@ func (p *Profile) AnnotateFindings(findings []*report.Finding, hotThresholdPct f
 				f.Severity = config.Error
 			}
 			f.Message = fmt.Sprintf("%s [hot path: %.1f%% cum / %.1f%% flat]", f.Message, cumPct, flatPct)
+			if _, hasMsg := f.Extra["message"]; hasMsg {
+				f.Extra["message"] = f.Message
+			}
 		}
 	}
 }

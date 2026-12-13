@@ -487,6 +487,7 @@ func mcpToolDefinitions() []mcpTool {
 					"production":       prodProp,
 					"coverage_gaps":    map[string]any{"type": "boolean", "description": "Include untested-file and untested-export findings."},
 					"coverage_profile": map[string]any{"type": "string", "description": "Path to Go coverage profile for exact CRAP scores."},
+					"pprof":            pprofProp,
 					"top":              map[string]any{"type": "integer", "description": "Cap output tables to top N entries."},
 				},
 			},

@@ -30,7 +30,8 @@ Configure the MCP server in your agent settings:
 Available MCP tools:
 - `goose_check_all` — Run all 4 engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. Accepts optional `pprof` (comma-separated CPU/heap `.pb.gz` profiles) to weight findings by runtime hotness.
 - `goose_dead_code` — Run dead-code, Go correctness, and algorithmic/data-structure optimization checks (also accepts optional `pprof`).
-- `goose_architecture`, `goose_health`, `goose_dupes`, `goose_audit` — Run individual engines.
+- `goose_health` — Compute complexity, CRAP scores, hotspots, coverage gaps, and 0–100 score (also accepts optional `pprof`).
+- `goose_architecture`, `goose_dupes`, `goose_audit` — Run individual engines.
 - `goose_trace` — Trace symbol liveness (`path/to/file.go:Symbol`) before deleting.
 - `goose_fix` — Preview (`dry_run: true`) or apply (`dry_run: false`) safe auto-removals with `go build` rollback verification (requires clean git tree unless `force: true`).
 - `goose_explain` — Get detailed rule explanations and remediation steps.

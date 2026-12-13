@@ -100,16 +100,25 @@ func HealthDoc(v HealthView) *Doc {
 		if f.Name == "<file>" {
 			kind = "large-file"
 		}
+		extra := map[string]any{
+			"name": f.Name, "cyclomatic": f.Cyclomatic, "cognitive": f.Cognitive,
+			"lines": f.Lines, "exceeded": f.Exceeded, "band": f.Band,
+		}
+		if f.PprofCumPct > 0 || f.PprofFlatPct > 0 {
+			extra["pprof_flat_pct"] = f.PprofFlatPct
+			extra["pprof_cum_pct"] = f.PprofCumPct
+		}
+		if f.HotPath {
+			extra["hot_path"] = true
+			msg = fmt.Sprintf("%s [hot path: %.1f%% cum / %.1f%% flat]", msg, f.PprofCumPct, f.PprofFlatPct)
+		}
 		d.Findings = append(d.Findings, &Finding{
 			Kind: kind, Rule: "complexity-cyclomatic",
 			Path: f.Path, Line: f.Line, Col: f.Col,
 			Message:  msg,
 			Severity: sev,
 			ID:       Fingerprint(kind, f.Path, f.Name),
-			Extra: map[string]any{
-				"name": f.Name, "cyclomatic": f.Cyclomatic, "cognitive": f.Cognitive,
-				"lines": f.Lines, "exceeded": f.Exceeded, "band": f.Band,
-			},
+			Extra:    extra,
 		})
 	}
 	if v.Gaps != nil {
@@ -240,6 +249,13 @@ func HealthJSON(v HealthView) string {
 			}
 			if f.Crap > 0 {
 				m["crap"] = f.Crap
+			}
+			if f.PprofCumPct > 0 || f.PprofFlatPct > 0 {
+				m["pprof_flat_pct"] = f.PprofFlatPct
+				m["pprof_cum_pct"] = f.PprofCumPct
+			}
+			if f.HotPath {
+				m["hot_path"] = true
 			}
 			fs = append(fs, m)
 		}
@@ -448,7 +464,11 @@ func HealthHuman(v HealthView) string {
 				cur = f.Path
 				fmt.Fprintf(&b, "  %s\n", f.Path)
 			}
-			fmt.Fprintf(&b, "    :%d %s\n", f.Line, f.Name)
+			if f.HotPath {
+				fmt.Fprintf(&b, "    :%d %s [hot: %.1f%% cum]\n", f.Line, f.Name, f.PprofCumPct)
+			} else {
+				fmt.Fprintf(&b, "    :%d %s\n", f.Line, f.Name)
+			}
 			fmt.Fprintf(&b, "        %s%-3d cyclomatic  %s%-3d cognitive  %4d lines\n",
 				mark(f, "cyclomatic"), f.Cyclomatic, mark(f, "cognitive"), f.Cognitive, f.Lines)
 			if f.Crap > 0 {
@@ -736,8 +756,12 @@ func HealthCompact(v HealthView) string {
 			continue
 		}
 		dims := strings.Join(f.Exceeded, " ")
-		fmt.Fprintf(&b, "complexity:%s:%d:%s cyc=%d cog=%d lines=%d exceeded=%s\n",
-			f.Path, f.Line, f.Name, f.Cyclomatic, f.Cognitive, f.Lines, dims)
+		hotTag := ""
+		if f.HotPath {
+			hotTag = fmt.Sprintf(" hot=true pprof_cum=%.1f%%", f.PprofCumPct)
+		}
+		fmt.Fprintf(&b, "complexity:%s:%d:%s cyc=%d cog=%d lines=%d exceeded=%s%s\n",
+			f.Path, f.Line, f.Name, f.Cyclomatic, f.Cognitive, f.Lines, dims, hotTag)
 	}
 	if v.Gaps != nil {
 		g := v.Gaps
@@ -770,8 +794,12 @@ func HealthMarkdown(v HealthView) string {
 			if f.Name == "<file>" {
 				continue
 			}
+			fnLabel := f.Name
+			if f.HotPath {
+				fnLabel = fmt.Sprintf("%s (hot: %.1f%% cum)", f.Name, f.PprofCumPct)
+			}
 			fmt.Fprintf(&b, "| %s | %s | %d | %d | %d | %d |\n",
-				f.Path, f.Name, f.Line, f.Cyclomatic, f.Cognitive, f.Lines)
+				f.Path, fnLabel, f.Line, f.Cyclomatic, f.Cognitive, f.Lines)
 		}
 	}
 	if v.Sections.Score {

@@ -1301,6 +1301,9 @@ func (r *Result) runGoIssues(a *Analysis) {
 			if iss.Symbol != "" {
 				extra["symbol"] = iss.Symbol
 			}
+			if iss.Message != "" {
+				extra["message"] = iss.Message
+			}
 			for k, v := range iss.Extra {
 				extra[k] = v
 			}

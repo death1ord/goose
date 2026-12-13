@@ -721,13 +721,7 @@ func handleNilErrIfStmt(s *ast.IfStmt, mayBeNil, addrTaken map[types.Object]bool
 	}
 	bodyState := cloneObjSet(mayBeNil)
 	elseState := cloneObjSet(mayBeNil)
-	if cmpObj, cmpOp := nilCompareExpr(s.Cond, info); cmpObj != nil {
-		if cmpOp == token.NEQ {
-			delete(bodyState, cmpObj)
-		} else if cmpOp == token.EQL {
-			delete(elseState, cmpObj)
-		}
-	}
+	applyNilGuardCond(s.Cond, bodyState, elseState, info)
 	bodyTerm := walkNilErrStmts(s.Body.List, bodyState, addrTaken, resultTypes, fnName, ff, info, fset)
 	elseTerm := walkNilErrElse(s.Else, elseState, addrTaken, resultTypes, fnName, ff, info, fset)
 	if bodyTerm && elseTerm {
@@ -735,6 +729,41 @@ func handleNilErrIfStmt(s *ast.IfStmt, mayBeNil, addrTaken map[types.Object]bool
 	}
 	mergeNilErrBranchState(mayBeNil, bodyState, elseState, bodyTerm, elseTerm, s.Else != nil)
 	return false
+}
+
+// applyNilGuardCond refines nilability along true (body) and false (else) branches:
+//   - `x != nil` (and any `&&`-conjunct of it) guarantees x is non-nil in bodyState.
+//   - `x == nil` (and any `||`-disjunct of it) guarantees x is non-nil in elseState.
+func applyNilGuardCond(cond ast.Expr, bodyState, elseState map[types.Object]bool, info *types.Info) {
+	if cond == nil {
+		return
+	}
+	if p, ok := cond.(*ast.ParenExpr); ok {
+		applyNilGuardCond(p.X, bodyState, elseState, info)
+		return
+	}
+	if cmpObj, cmpOp := nilCompareExpr(cond, info); cmpObj != nil {
+		if cmpOp == token.NEQ {
+			delete(bodyState, cmpObj)
+		} else if cmpOp == token.EQL {
+			delete(elseState, cmpObj)
+		}
+		return
+	}
+	bin, ok := cond.(*ast.BinaryExpr)
+	if !ok {
+		return
+	}
+	switch bin.Op {
+	case token.LAND:
+		// If A && B is true (bodyState), both A and B hold.
+		applyNilGuardCond(bin.X, bodyState, nil, info)
+		applyNilGuardCond(bin.Y, bodyState, nil, info)
+	case token.LOR:
+		// If A || B is false (elseState), both A and B are false.
+		applyNilGuardCond(bin.X, nil, elseState, info)
+		applyNilGuardCond(bin.Y, nil, elseState, info)
+	}
 }
 
 func walkNilErrElse(el ast.Stmt, state, addrTaken map[types.Object]bool, resultTypes []types.Type, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) bool {
