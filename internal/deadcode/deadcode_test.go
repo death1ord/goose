@@ -1133,3 +1133,50 @@ func main() {
 		t.Errorf("expected only NeverUsed as unused-method for generic interface implementor, got %v", unusedMethods)
 	}
 }
+
+func TestIgnoreExportsAndPublicPackages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":        "module testmod\n\ngo 1.24\n",
+		"main.go":       "package main\nimport \"testmod/pkg\"\nfunc main() { pkg.Live() }\n",
+		"pkg/lib.go":    "package pkg\nfunc Live() {}\nfunc IgnoredExport() {}\nfunc DeadExport() {}\n",
+		"pubapi/api.go": "package pubapi\nfunc PublicExport() {}\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Defaults()
+	cfg.Root = dir
+	cfg.IgnoreExports = []config.IgnoreExport{{File: "pkg/lib.go", Exports: []string{"IgnoredExport"}}}
+	cfg.PublicPackages = []string{"testmod/pubapi"}
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := facts.Build(ld)
+	g := graph.Build(proj)
+	res := Run(&Analysis{Proj: proj, Graph: g, Cfg: cfg})
+
+	var syms []string
+	for _, f := range res.Findings {
+		if f.Path == "pubapi/api.go" {
+			t.Errorf("publicPackages file pubapi/api.go should not produce findings: %+v", f)
+		}
+		if f.Kind == "unused-export" {
+			sym, _ := f.Extra["symbol"].(string)
+			syms = append(syms, sym)
+		}
+	}
+	if len(syms) != 1 || syms[0] != "DeadExport" {
+		t.Errorf("expected only DeadExport, got %v", syms)
+	}
+}

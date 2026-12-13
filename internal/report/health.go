@@ -237,8 +237,13 @@ func HealthJSON(v HealthView) string {
 
 	if v.Sections.Complexity {
 		fs := make([]any, 0, len(res.Findings))
+		var largeFiles []any
 		for _, f := range sortedHealthFindings(v) {
 			if f.Name == "<file>" {
+				largeFiles = append(largeFiles, map[string]any{
+					"path": f.Path, "line_count": f.Lines,
+					"exceeded": f.Exceeded, "severity": f.Band,
+				})
 				continue
 			}
 			m := map[string]any{
@@ -260,6 +265,9 @@ func HealthJSON(v HealthView) string {
 			fs = append(fs, m)
 		}
 		root["findings"] = fs
+		if len(largeFiles) > 0 {
+			root["large_files"] = largeFiles
+		}
 	}
 	if v.Sections.LargeFuncs && len(res.LargeFuncs) > 0 {
 		lf := make([]any, 0, len(res.LargeFuncs))
@@ -894,8 +902,13 @@ func HealthGroupedJSON(v HealthView, project *health.Result, bodies map[string]*
 		}
 		if v.Sections.Complexity {
 			fs := make([]any, 0, len(r.Findings))
+			var largeFiles []any
 			for _, f := range r.Findings {
 				if f.Name == "<file>" {
+					largeFiles = append(largeFiles, map[string]any{
+						"path": f.Path, "line_count": f.Lines,
+						"exceeded": f.Exceeded, "severity": f.Band,
+					})
 					continue
 				}
 				m := map[string]any{"path": f.Path, "name": f.Name, "line": f.Line, "col": f.Col,
@@ -907,6 +920,9 @@ func HealthGroupedJSON(v HealthView, project *health.Result, bodies map[string]*
 				fs = append(fs, m)
 			}
 			g["findings"] = fs
+			if len(largeFiles) > 0 {
+				g["large_files"] = largeFiles
+			}
 			lf := make([]any, 0, len(r.LargeFuncs))
 			for _, f := range r.LargeFuncs {
 				lf = append(lf, map[string]any{"path": f.Path, "name": f.Name, "line": f.Line,

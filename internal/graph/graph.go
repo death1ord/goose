@@ -64,20 +64,24 @@ func (g *Graph) EntryPackages(cfg *config.Config) []string {
 	for pkg := range g.Pkg.EntryPkgs {
 		roots[pkg] = true
 	}
-	for _, pattern := range cfg.Entry {
-		for _, pkg := range g.Packages {
-			if config.MatchPath(pattern, pkg) {
-				roots[pkg] = true
+	addPatterns := func(patterns []string) {
+		for _, pattern := range patterns {
+			for _, pkg := range g.Packages {
+				if pattern == pkg || config.MatchPath(pattern, pkg) {
+					roots[pkg] = true
+				}
 			}
-		}
-		if g.Pkg != nil {
-			for _, ff := range g.Pkg.Files {
-				if !ff.InTest && config.MatchPath(pattern, ff.Rel) {
-					roots[ff.PkgPath] = true
+			if g.Pkg != nil {
+				for _, ff := range g.Pkg.Files {
+					if !ff.InTest && config.MatchPath(pattern, ff.Rel) {
+						roots[ff.PkgPath] = true
+					}
 				}
 			}
 		}
 	}
+	addPatterns(cfg.Entry)
+	addPatterns(cfg.PublicPackages)
 	var out []string
 	for pkg := range roots {
 		out = append(out, pkg)

@@ -161,6 +161,9 @@ func Run(a *Analysis) *Result {
 		if e.Exported && entries[e.PkgPath] && !a.Opts.IncludeEntryExports {
 			continue
 		}
+		if e.Exported && a.ignoreExport(ff.Rel, e.Name) {
+			continue
+		}
 		// A symbol inside an unused file is reported on the file, not again on
 		// the symbol, unless --show-cascade asks for the full list.
 		if deadPkg[e.PkgPath] && !a.Opts.ShowCascade {
@@ -1112,7 +1115,7 @@ func (r *Result) runCanBeUnexported(a *Analysis, live map[facts.Key]bool, entrie
 			continue
 		}
 		ff := a.Proj.Files[e.File]
-		if a.skipFindings(ff) || a.isPublicPackage(e.PkgPath, ff.Rel) {
+		if a.skipFindings(ff) || a.isPublicPackage(e.PkgPath, ff.Rel) || a.ignoreExport(ff.Rel, e.Name) {
 			continue
 		}
 		sev := a.Cfg.RuleSeverity(rule, ff.Rel)
@@ -1145,6 +1148,20 @@ func (r *Result) runCanBeUnexported(a *Analysis, live map[facts.Key]bool, entrie
 			Extra:    entityExtra(e),
 		})
 	}
+}
+
+func (a *Analysis) ignoreExport(rel, name string) bool {
+	for _, ie := range a.Cfg.IgnoreExports {
+		if ie.File != "" && ie.File != rel && !config.MatchPath(ie.File, rel) {
+			continue
+		}
+		for _, exp := range ie.Exports {
+			if exp == name || config.MatchName(exp, name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *Analysis) isPublicPackage(pkgPath, rel string) bool {

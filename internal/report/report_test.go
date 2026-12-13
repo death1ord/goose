@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"goose/internal/config"
+	"goose/internal/health"
 )
 
 func finding(kind string, sev config.Severity) *Finding {
@@ -104,5 +105,22 @@ func TestRuleForKind(t *testing.T) {
 	}
 	if got := RuleForKind("complexity-finding"); got != "complexity-cyclomatic" {
 		t.Errorf("RuleForKind complexity-finding = %q", got)
+	}
+}
+
+func TestHealthJSONEmitsLargeFiles(t *testing.T) {
+	v := HealthView{
+		Res: &health.Result{
+			Findings: []health.Finding{{
+				Path: "big.go", Name: "<file>", Line: 1, Lines: 400,
+				Exceeded: []string{"file_lines"}, Band: "high",
+			}},
+		},
+		Cfg:      config.Defaults(),
+		Sections: HealthSections{Complexity: true},
+	}
+	out := HealthJSON(v)
+	if !strings.Contains(out, `"large_files"`) || !strings.Contains(out, `"big.go"`) {
+		t.Errorf("expected HealthJSON to emit large_files for <file> finding, got:\n%s", out)
 	}
 }
