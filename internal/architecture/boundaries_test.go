@@ -144,3 +144,63 @@ func TestDeepImportDetection(t *testing.T) {
 		t.Errorf("expected testmod/feature/sub/deep to be flagged as deep-import")
 	}
 }
+
+func TestBoundaryOverridesGeneratedAndSuppression(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Boundaries.Preset = "layered"
+	cfg.Boundaries.Coverage.RequireAllFiles = true
+	cfg.Overrides = []config.Override{{
+		Files: []string{"domain/exempt.go", "unassigned/exempt.go"},
+		Rules: map[string]string{"boundary-violation": "off"},
+	}}
+	proj := &facts.Project{
+		Module: facts.ModuleInfo{Path: "testmod"},
+		Files: map[string]*facts.FileFacts{
+			"/repo/domain/exempt.go": {
+				Path: "/repo/domain/exempt.go", Rel: "domain/exempt.go", PkgPath: "testmod/domain",
+				Imports: []facts.ImportInfo{{Path: "testmod/infrastructure/db", Line: 3}},
+			},
+			"/repo/domain/bad.go": {
+				Path: "/repo/domain/bad.go", Rel: "domain/bad.go", PkgPath: "testmod/domain",
+				Imports: []facts.ImportInfo{{Path: "testmod/infrastructure/db", Line: 3}},
+			},
+			"/repo/infrastructure/db/db.go": {
+				Path: "/repo/infrastructure/db/db.go", Rel: "infrastructure/db/db.go", PkgPath: "testmod/infrastructure/db",
+			},
+			"/repo/unassigned/exempt.go": {
+				Path: "/repo/unassigned/exempt.go", Rel: "unassigned/exempt.go", PkgPath: "testmod/unassigned",
+			},
+			"/repo/unassigned/gen_pb.go": {
+				Path: "/repo/unassigned/gen_pb.go", Rel: "unassigned/gen_pb.go", PkgPath: "testmod/unassigned",
+				Generated: true,
+			},
+			"/repo/unassigned/suppressed.go": {
+				Path: "/repo/unassigned/suppressed.go", Rel: "unassigned/suppressed.go", PkgPath: "testmod/unassigned",
+				Suppressions: []*facts.Suppression{{Kind: "file", Line: 1, Types: []string{"boundary-violation"}}},
+			},
+			"/repo/unassigned/loose.go": {
+				Path: "/repo/unassigned/loose.go", Rel: "unassigned/loose.go", PkgPath: "testmod/unassigned",
+			},
+		},
+	}
+	a := &Analysis{Proj: proj, Cfg: cfg}
+	res, err := a.Run(Options{Boundaries: true, SelectorsSet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, f := range res.Findings {
+		got[f.Path] = f.Kind
+	}
+	if got["domain/bad.go"] != "boundary-violation" {
+		t.Errorf("expected boundary-violation on domain/bad.go, got %v", got)
+	}
+	if got["unassigned/loose.go"] != "boundary-coverage" {
+		t.Errorf("expected boundary-coverage on unassigned/loose.go, got %v", got)
+	}
+	for _, excluded := range []string{"domain/exempt.go", "unassigned/exempt.go", "unassigned/gen_pb.go", "unassigned/suppressed.go"} {
+		if k, ok := got[excluded]; ok {
+			t.Errorf("expected %s to be excluded/suppressed, got %s", excluded, k)
+		}
+	}
+}

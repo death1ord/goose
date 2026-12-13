@@ -184,8 +184,7 @@ func (a *Analysis) allowed(rules []config.BoundaryRule, from, to string) (bool, 
 // per-file; a package's zone for an import edge is the zone of any zoned
 // production file in the target package (packages rarely span zones).
 func (a *Analysis) boundaryViolations(classified map[string]string) []*report.Finding {
-	sev := a.Cfg.RuleSeverity("boundary-violation", "")
-	if sev == config.Off {
+	if a.Cfg.RuleSeverity("boundary-violation", "") == config.Off && len(a.Cfg.Overrides) == 0 {
 		return nil
 	}
 	rules := a.effectiveRules(nil)
@@ -229,6 +228,10 @@ func (a *Analysis) boundaryViolations(classified map[string]string) []*report.Fi
 		if fromZone == "" {
 			continue // only zoned files are checked
 		}
+		sev := a.Cfg.RuleSeverity("boundary-violation", ff.Rel)
+		if sev == config.Off {
+			continue
+		}
 		for _, imp := range ff.Imports {
 			for _, toZone := range pkgZones[imp.Path] {
 				if toZone == fromZone {
@@ -262,17 +265,20 @@ func (a *Analysis) boundaryViolations(classified map[string]string) []*report.Fi
 
 // boundaryCoverage reports production files that match no zone.
 func (a *Analysis) boundaryCoverage(classified map[string]string, production bool) []*report.Finding {
-	sev := a.Cfg.RuleSeverity("boundary-violation", "")
-	if sev == config.Off {
+	if a.Cfg.RuleSeverity("boundary-violation", "") == config.Off && len(a.Cfg.Overrides) == 0 {
 		return nil
 	}
 	allow := a.Cfg.Boundaries.Coverage.AllowUnmatched
 	var out []*report.Finding
 	for _, ff := range a.sortedFiles() {
-		if ff.InTest && production {
+		if ff.Generated || (ff.InTest && production) {
 			continue
 		}
 		if _, zoned := classified[ff.Rel]; zoned {
+			continue
+		}
+		sev := a.Cfg.RuleSeverity("boundary-violation", ff.Rel)
+		if sev == config.Off {
 			continue
 		}
 		exempt := false

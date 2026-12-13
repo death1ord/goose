@@ -1668,6 +1668,7 @@ var nonDeadCodeRules = map[string]bool{
 	"circular-dependencies":  true,
 	"package-cycle":          true,
 	"boundary-violation":     true,
+	"boundary-coverage":      true,
 	"policy-violation":       true,
 	"deep-import":            true,
 	"complexity-cyclomatic":  true,

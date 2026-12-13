@@ -294,6 +294,7 @@ var sectionTitles = map[string]string{
 	"circular-dependency":        "Circular dependencies",
 	"package-cycle":              "Package cycles",
 	"boundary-violation":         "Boundary violations",
+	"boundary-coverage":          "Unassigned boundary files",
 	"policy-violation":           "Policy violations",
 	"stale-suppression":          "Stale suppressions",
 	"complexity-finding":         "High complexity functions",

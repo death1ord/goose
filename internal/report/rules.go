@@ -10,6 +10,7 @@ import (
 // enough.
 var kindToRule = map[string]string{
 	"boundary-violation":         "boundary-violation",
+	"boundary-coverage":          "boundary-violation",
 	"complexity-finding":         "complexity-cyclomatic",
 	"clone-group":                "duplicated-code",
 	"package-cycle":              "package-cycle",

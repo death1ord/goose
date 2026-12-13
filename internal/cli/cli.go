@@ -2095,6 +2095,7 @@ var explanations = map[string]string{
 	"circular-dependency":        "A package cycle forms when A imports B and B imports A (possibly\nthrough more packages). Go itself rejects import cycles between\npackages in one module; cycles across workspaces still block\nindependent builds.",
 	"package-cycle":              "Two or more workspace modules or packages import each other in a cycle.",
 	"boundary-violation":         "A boundary violation crosses an architecture zone rule you defined\nin boundaries.",
+	"boundary-coverage":          "A source file matches no defined architecture boundary zone while\nboundaries.coverage.requireAllFiles is enabled.",
 	"policy-violation":           "A file or call violates a configured architecture rule-pack policy.",
 	"deep-import":                "A deep import bypasses a top-level package root to import a nested\nsubpackage directly.",
 	"complexity-finding":         "A function exceeds the cyclomatic or cognitive ceiling. Split the\ndecision logic into named helpers.",

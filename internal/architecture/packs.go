@@ -250,7 +250,7 @@ func (a *Analysis) policyViolations(classified map[string]string, production boo
 		return nil, nil, nil
 	}
 	master := a.Cfg.RuleSeverity("policy-violation", "")
-	if master == config.Off {
+	if master == config.Off && len(a.Cfg.Overrides) == 0 {
 		return nil, nil, nil
 	}
 	// exportedByPkg lists exported entity names per package for banned-export.
@@ -271,7 +271,7 @@ func (a *Analysis) policyViolations(classified map[string]string, production boo
 					sev = s
 				}
 			}
-			if sev == config.Off {
+			if sev == config.Off && len(a.Cfg.Overrides) == 0 {
 				continue
 			}
 			inZone := func(rel string) bool {
@@ -286,13 +286,27 @@ func (a *Analysis) policyViolations(classified map[string]string, production boo
 				}
 				return false
 			}
+			var raw []*report.Finding
 			switch rl.Kind {
 			case "banned-call":
-				out = append(out, a.bannedCalls(pack, rl, sev, inZone, production)...)
+				raw = a.bannedCalls(pack, rl, sev, inZone, production)
 			case "banned-import":
-				out = append(out, a.bannedImports(pack, rl, sev, inZone, production)...)
+				raw = a.bannedImports(pack, rl, sev, inZone, production)
 			case "banned-export":
-				out = append(out, a.bannedExports(pack, rl, sev, exportedByPkg, inZone)...)
+				raw = a.bannedExports(pack, rl, sev, exportedByPkg, inZone)
+			}
+			for _, f := range raw {
+				fileSev := a.Cfg.RuleSeverity("policy-violation", f.Path)
+				if fileSev == config.Off {
+					continue
+				}
+				if fileSev != master {
+					f.Severity = fileSev
+				}
+				if f.Severity == config.Off {
+					continue
+				}
+				out = append(out, f)
 			}
 		}
 	}

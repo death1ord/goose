@@ -14,7 +14,7 @@ var sectionOrder = []string{
 	"unused-field", "unused-method", "unused-constant", "unused-variable",
 	"unused-dependency", "unused-test-dependency", "unlisted-dependency",
 	"unresolved-import", "duplicate-export", "circular-dependency",
-	"package-cycle", "boundary-violation", "policy-violation",
+	"package-cycle", "boundary-violation", "boundary-coverage", "policy-violation",
 	"stale-suppression", "missing-suppression-reason",
 }
 
@@ -241,7 +241,8 @@ var tailNouns = map[string]string{
 	"unlisted-dependency": "unlisted dependency", "unresolved-import": "unresolved import",
 	"duplicate-export": "duplicate export", "circular-dependency": "cycle",
 	"package-cycle": "package cycle", "boundary-violation": "boundary violation",
-	"policy-violation": "policy violation", "stale-suppression": "stale suppression",
+	"boundary-coverage": "unassigned file",
+	"policy-violation":  "policy violation", "stale-suppression": "stale suppression",
 	"missing-suppression-reason": "suppression without a reason",
 	"write-only-field":           "write-only field", "write-only-variable": "write-only variable",
 	"can-be-unexported": "over-exported symbol", "unused-interface-method": "unused interface method",
