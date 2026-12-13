@@ -791,6 +791,7 @@ func (b *builder) creditStdlibInterfaces() {
 	if len(want) == 0 {
 		return
 	}
+	instConcretes, _ := b.collectInstantiatedTypes()
 	for entry := range b.proj.Files {
 		ff := b.proj.File(entry)
 		pkg := b.typesPackage(ff.PkgPath)
@@ -814,8 +815,9 @@ func (b *builder) creditStdlibInterfaces() {
 			if len(b.proj.UsesOf(typeKey)) == 0 && !b.proj.InterfaceSatisfied[typeKey] {
 				continue
 			}
+			candidates := append([]types.Type{obj.Type()}, instConcretes[typeKey]...)
 			for ifaceName, it := range want {
-				if !satisfies(obj.Type(), it) {
+				if !satisfiesAny(candidates, it) {
 					continue
 				}
 				for i := 0; i < it.NumMethods(); i++ {
@@ -840,7 +842,80 @@ func (b *builder) creditStdlibInterfaces() {
 
 // satisfies reports whether T or *T implements the interface it.
 func satisfies(T types.Type, it *types.Interface) bool {
+	if it == nil || !it.IsMethodSet() || it.NumMethods() == 0 {
+		return false
+	}
 	return types.Implements(T, it) || types.Implements(types.NewPointer(T), it)
+}
+
+func satisfiesAny(ts []types.Type, it *types.Interface) bool {
+	for _, t := range ts {
+		if satisfies(t, it) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *builder) collectInstantiatedTypes() (concretes map[Key][]types.Type, ifaces map[Key][]*types.Interface) {
+	concretes = map[Key][]types.Type{}
+	ifaces = map[Key][]*types.Interface{}
+	seen := map[Key]map[string]bool{}
+	add := func(t types.Type) {
+		if t == nil {
+			return
+		}
+		t = types.Unalias(t)
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = types.Unalias(ptr.Elem())
+		}
+		named, ok := t.(*types.Named)
+		if !ok || named.TypeArgs().Len() == 0 {
+			return
+		}
+		origObj := named.Origin().Obj()
+		if origObj == nil || origObj.Pkg() == nil {
+			return
+		}
+		sig := named.String()
+		if it, isIface := named.Underlying().(*types.Interface); isIface {
+			key := MakeKey(KindInterface, origObj.Pkg().Path(), "", origObj.Name())
+			if _, ok := b.proj.InterfaceMethods[key]; !ok {
+				return
+			}
+			if seen[key] == nil {
+				seen[key] = map[string]bool{}
+			}
+			if !seen[key][sig] {
+				seen[key][sig] = true
+				ifaces[key] = append(ifaces[key], it)
+			}
+			return
+		}
+		key := MakeKey(KindType, origObj.Pkg().Path(), "", origObj.Name())
+		if _, ok := b.proj.Entities[key]; !ok {
+			return
+		}
+		if seen[key] == nil {
+			seen[key] = map[string]bool{}
+		}
+		if !seen[key][sig] {
+			seen[key][sig] = true
+			concretes[key] = append(concretes[key], named)
+		}
+	}
+	for _, pkg := range b.ld.Pkgs {
+		if pkg.TypesInfo == nil || !b.ld.IsProjectPkg(pkg) {
+			continue
+		}
+		for _, inst := range pkg.TypesInfo.Instances {
+			add(inst.Type)
+		}
+		for _, tv := range pkg.TypesInfo.Types {
+			add(tv.Type)
+		}
+	}
+	return concretes, ifaces
 }
 
 // resolveStdInterfaces finds each wanted well-known interface inside any of
@@ -980,17 +1055,23 @@ func (b *builder) interfaceMethodNames(ifaceKey Key) map[string]bool {
 }
 
 // interfaceImplementors returns, per candidate interface, the project named
-// types that satisfy it.
+// types that satisfy it (including concrete and interface generic instantiations).
 func (b *builder) interfaceImplementors(used map[Key]bool) map[Key][]Key {
 	out := map[Key][]Key{}
-	candidates := map[Key]*types.Interface{}
+	instConcretes, instIfaces := b.collectInstantiatedTypes()
+	candidates := map[Key][]*types.Interface{}
 	for key := range b.proj.InterfaceMethods {
 		t, ok := b.projectType(key.Pkg(), key.Name())
 		if !ok {
 			continue
 		}
-		if it, ok := t.Underlying().(*types.Interface); ok {
-			candidates[key] = it
+		if it, ok := t.Underlying().(*types.Interface); ok && it.IsMethodSet() && it.NumMethods() > 0 {
+			candidates[key] = append(candidates[key], it)
+		}
+		for _, instIt := range instIfaces[key] {
+			if instIt.IsMethodSet() && instIt.NumMethods() > 0 {
+				candidates[key] = append(candidates[key], instIt)
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -1018,11 +1099,19 @@ func (b *builder) interfaceImplementors(used map[Key]bool) map[Key][]Key {
 			if len(b.proj.LiveUses(typeKey)) == 0 && !b.proj.InterfaceSatisfied[typeKey] {
 				continue
 			}
-			for ifaceKey, it := range candidates {
+			concreteTypes := append([]types.Type{obj.Type()}, instConcretes[typeKey]...)
+			for ifaceKey, ifaceList := range candidates {
 				if ifaceKey.Pkg() == obj.Pkg().Path() && ifaceKey.Name() == obj.Name() {
 					continue
 				}
-				if types.Implements(obj.Type(), it) || types.Implements(types.NewPointer(obj.Type()), it) {
+				matched := false
+				for _, it := range ifaceList {
+					if satisfiesAny(concreteTypes, it) {
+						matched = true
+						break
+					}
+				}
+				if matched {
 					out[ifaceKey] = append(out[ifaceKey], typeKey)
 				}
 			}

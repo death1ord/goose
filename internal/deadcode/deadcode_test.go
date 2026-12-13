@@ -1060,3 +1060,76 @@ func UsePayload(raw []byte) Payload {
 		t.Errorf("expected unused-field for json:\"-\" field Secret, got findings: %+v", res.Findings)
 	}
 }
+
+func TestGenericInterfaceSatisfaction(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module testmod\n\ngo 1.24\n",
+		"pkg/store.go": `package pkg
+
+type Store[K comparable, V any] interface {
+	Get(k K) (V, bool)
+	Put(k K, v V)
+}
+
+type MemStore[K comparable, V any] struct {
+	m map[K]V
+}
+
+func NewMemStore[K comparable, V any]() *MemStore[K, V] {
+	return &MemStore[K, V]{m: map[K]V{}}
+}
+
+func (s *MemStore[K, V]) Get(k K) (V, bool) { v, ok := s.m[k]; return v, ok }
+func (s *MemStore[K, V]) Put(k K, v V)      { s.m[k] = v }
+func (s *MemStore[K, V]) NeverUsed()        {}
+
+func Exercise(v any) {
+	if st, ok := v.(Store[string, int]); ok {
+		st.Put("a", 1)
+		_, _ = st.Get("a")
+	}
+}
+`,
+		"main.go": `package main
+
+import "testmod/pkg"
+
+func main() {
+	pkg.Exercise(pkg.NewMemStore[string, int]())
+}
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Defaults()
+	cfg.Root = dir
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := facts.Build(ld)
+	g := graph.Build(proj)
+	res := Run(&Analysis{Proj: proj, Graph: g, Cfg: cfg})
+
+	var unusedMethods []string
+	for _, f := range res.Findings {
+		if f.Kind == "unused-method" {
+			sym, _ := f.Extra["symbol"].(string)
+			unusedMethods = append(unusedMethods, sym)
+		}
+	}
+	if len(unusedMethods) != 1 || unusedMethods[0] != "NeverUsed" {
+		t.Errorf("expected only NeverUsed as unused-method for generic interface implementor, got %v", unusedMethods)
+	}
+}

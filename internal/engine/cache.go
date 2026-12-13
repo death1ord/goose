@@ -27,7 +27,7 @@ import (
 	"goose/internal/version"
 )
 
-const cacheSchemaVersion = "goose-facts-cache-v10"
+const cacheSchemaVersion = "goose-facts-cache-v11"
 
 var (
 	binFpOnce sync.Once
