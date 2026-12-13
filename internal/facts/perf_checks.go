@@ -781,7 +781,7 @@ func checkLoopCallPerf(call *ast.CallExpr, lc *loopCtx, fnName string, ff *FileF
 
 func checkLoopSlicesCall(call *ast.CallExpr, name string, lc *loopCtx, fnName string, pos token.Position, ff *FileFacts, info *types.Info) {
 	switch name {
-	case "Contains", "Index", "IndexFunc":
+	case "Contains", "ContainsFunc", "Index", "IndexFunc":
 		if len(call.Args) >= 2 {
 			if argID, ok := call.Args[0].(*ast.Ident); ok {
 				if obj := info.Uses[argID]; obj != nil && !lc.loopDecls[obj] {
@@ -957,7 +957,8 @@ func checkNestedLinearScan(inner *ast.RangeStmt, lc *loopCtx, fnName string, ff 
 		}
 		xObj := rootIdentObj(bin.X, info)
 		yObj := rootIdentObj(bin.Y, info)
-		if (xObj == innerValObj && lc.loopIterVars[yObj]) || (yObj == innerValObj && lc.loopIterVars[xObj]) {
+		if (xObj == innerValObj && exprUsesOuterIterVar(bin.Y, lc.loopIterVars, info)) ||
+			(yObj == innerValObj && exprUsesOuterIterVar(bin.X, lc.loopIterVars, info)) {
 			foundMatch = true
 		}
 		return !foundMatch
@@ -1361,17 +1362,32 @@ func isControlFlowGuard(st ast.Stmt) bool {
 }
 
 func checkBadSyncPool(body *ast.BlockStmt, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
-	hasCapCheck := false
+	cappedBufObjs := map[types.Object]bool{}
+	anyBufCapCheck := false
 	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Cap" {
-				hasCapCheck = true
-			}
-			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "cap" {
-				hasCapCheck = true
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Cap" {
+			return true
+		}
+		recvT := info.TypeOf(sel.X)
+		if recvT != nil {
+			if ptr, ok := types.Unalias(recvT).(*types.Pointer); ok && isGrowableBufferPtr(ptr.Elem()) {
+				anyBufCapCheck = true
+				if obj := rootIdentObj(sel.X, info); obj != nil {
+					cappedBufObjs[obj] = true
+				}
+			} else if isGrowableBufferPtr(recvT) {
+				anyBufCapCheck = true
+				if obj := rootIdentObj(sel.X, info); obj != nil {
+					cappedBufObjs[obj] = true
+				}
 			}
 		}
-		return !hasCapCheck
+		return true
 	})
 
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -1394,12 +1410,16 @@ func checkBadSyncPool(body *ast.BlockStmt, fnName string, ff *FileFacts, info *t
 		unaliased := types.Unalias(argT)
 		switch u := unaliased.Underlying().(type) {
 		case *types.Pointer:
-			if !hasCapCheck && isGrowableBufferPtr(u.Elem()) {
-				ff.GoIssues = append(ff.GoIssues, GoIssue{
-					Kind: "bad-sync-pool", Rule: "bad-sync-pool",
-					Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
-					Message: "Returning *bytes.Buffer/*strings.Builder to sync.Pool without checking Cap() can retain arbitrarily large allocations",
-				})
+			if isGrowableBufferPtr(u.Elem()) {
+				argObj := rootIdentObj(call.Args[0], info)
+				guarded := (argObj != nil && cappedBufObjs[argObj]) || (argObj == nil && anyBufCapCheck)
+				if !guarded {
+					ff.GoIssues = append(ff.GoIssues, GoIssue{
+						Kind: "bad-sync-pool", Rule: "bad-sync-pool",
+						Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
+						Message: "Returning *bytes.Buffer/*strings.Builder to sync.Pool without checking Cap() can retain arbitrarily large allocations",
+					})
+				}
 			}
 		case *types.Interface:
 			// Interface value already boxed; skip.
@@ -1437,10 +1457,14 @@ func isGrowableBufferPtr(elem types.Type) bool {
 }
 
 func checkLockHeldAcrossIO(body *ast.BlockStmt, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
-	locked := false
-	for _, st := range body.List {
-		if es, ok := st.(*ast.ExprStmt); ok {
-			if call, ok := es.X.(*ast.CallExpr); ok {
+	walkLockIOStmts(body.List, false, fnName, ff, info, fset)
+}
+
+func walkLockIOStmts(stmts []ast.Stmt, locked bool, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) bool {
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ast.ExprStmt:
+			if call, ok := s.X.(*ast.CallExpr); ok {
 				if isMutexLockCall(call, info) {
 					locked = true
 					continue
@@ -1450,39 +1474,92 @@ func checkLockHeldAcrossIO(body *ast.BlockStmt, fnName string, ff *FileFacts, in
 					continue
 				}
 			}
-		}
-		if _, isDefer := st.(*ast.DeferStmt); isDefer {
+			if locked {
+				inspectLockIOCalls(s.X, fnName, ff, info, fset)
+			}
+		case *ast.DeferStmt:
 			// defer mu.Unlock() keeps the lock held until function return.
 			continue
+		case *ast.BlockStmt:
+			locked = walkLockIOStmts(s.List, locked, fnName, ff, info, fset)
+		case *ast.IfStmt:
+			if locked {
+				if s.Init != nil {
+					inspectLockIOCalls(s.Init, fnName, ff, info, fset)
+				}
+				inspectLockIOCalls(s.Cond, fnName, ff, info, fset)
+			}
+			walkLockIOStmts(s.Body.List, locked, fnName, ff, info, fset)
+			if s.Else != nil {
+				walkLockIOStmts([]ast.Stmt{s.Else}, locked, fnName, ff, info, fset)
+			}
+		case *ast.ForStmt:
+			if locked && s.Body != nil {
+				walkLockIOStmts(s.Body.List, locked, fnName, ff, info, fset)
+			} else if s.Body != nil {
+				walkLockIOStmts(s.Body.List, false, fnName, ff, info, fset)
+			}
+		case *ast.RangeStmt:
+			if s.Body != nil {
+				walkLockIOStmts(s.Body.List, locked, fnName, ff, info, fset)
+			}
+		case *ast.SwitchStmt:
+			if locked && s.Tag != nil {
+				inspectLockIOCalls(s.Tag, fnName, ff, info, fset)
+			}
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CaseClause); ok {
+						walkLockIOStmts(cl.Body, locked, fnName, ff, info, fset)
+					}
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CaseClause); ok {
+						walkLockIOStmts(cl.Body, locked, fnName, ff, info, fset)
+					}
+				}
+			}
+		case *ast.SelectStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CommClause); ok {
+						walkLockIOStmts(cl.Body, locked, fnName, ff, info, fset)
+					}
+				}
+			}
+		default:
+			if locked {
+				inspectLockIOCalls(st, fnName, ff, info, fset)
+			}
 		}
-		if !locked {
-			continue
-		}
-		ast.Inspect(st, func(n ast.Node) bool {
-			if _, isLit := n.(*ast.FuncLit); isLit {
-				return false
-			}
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			if isMutexUnlockCall(call, info) {
-				locked = false
-				return false
-			}
-			pkgPath, name := resolveCalleePkgAndName(call, info)
-			if isBlockingIOCall(pkgPath, name) {
-				pos := fset.Position(call.Pos())
-				ff.GoIssues = append(ff.GoIssues, GoIssue{
-					Kind: "lock-held-across-io", Rule: "lock-held-across-io",
-					Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
-					Message: fmt.Sprintf("Blocking call %s.%s executed while mutex lock is held; release lock before I/O or sleep", pkgPath, name),
-				})
-				return false
-			}
-			return true
-		})
 	}
+	return locked
+}
+
+func inspectLockIOCalls(node ast.Node, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		pkgPath, name := resolveCalleePkgAndName(call, info)
+		if isBlockingIOCall(pkgPath, name) {
+			pos := fset.Position(call.Pos())
+			ff.GoIssues = append(ff.GoIssues, GoIssue{
+				Kind: "lock-held-across-io", Rule: "lock-held-across-io",
+				Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
+				Message: fmt.Sprintf("Blocking call %s.%s executed while mutex lock is held; release lock before I/O or sleep", pkgPath, name),
+			})
+			return false
+		}
+		return true
+	})
 }
 
 func isMutexLockCall(call *ast.CallExpr, info *types.Info) bool {
@@ -1598,7 +1675,7 @@ func checkReflectEqualComparable(body *ast.BlockStmt, fnName string, ff *FileFac
 }
 
 func checkExponentialRecursion(fn *ast.FuncDecl, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {
-	if fn.Name == nil || fn.Recv != nil {
+	if fn.Name == nil {
 		return
 	}
 	fnObj := info.Defs[fn.Name]
@@ -1625,39 +1702,107 @@ func checkExponentialRecursion(fn *ast.FuncDecl, fnName string, ff *FileFacts, i
 	if hasCacheOrSliceOp {
 		return
 	}
-	// Look for a single return expression invoking fnObj 2+ times
-	// (e.g. `return fib(n-1) + fib(n-2)`), skipping disjoint tree/AST child
-	// traversals like `walk(n.Left) + walk(n.Right)`.
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		ret, ok := n.(*ast.ReturnStmt)
-		if !ok {
-			return true
-		}
-		for _, res := range ret.Results {
-			calls := collectSelfCalls(res, fnObj, info)
-			if len(calls) >= 2 && !isDisjointChildTraversal(calls, info) {
-				pos := fset.Position(ret.Pos())
-				ff.GoIssues = append(ff.GoIssues, GoIssue{
-					Kind: "exponential-recursion", Rule: "exponential-recursion",
-					Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
-					Message: fmt.Sprintf("Function %q makes multiple unmemoized recursive self-calls in one expression (potential O(2^N)); add memoization or dynamic programming", fnName),
-				})
-				return false
-			}
-		}
-		return true
-	})
+	// Find the maximum number of self-calls executed along a single non-mutually-exclusive
+	// execution path (catching both `return fib(n-1) + fib(n-2)` and split-variable
+	// `a := fib(n-1); b := fib(n-2); return a + b`, on both functions and methods),
+	// while skipping disjoint tree/AST child traversals like `walk(n.Left) + walk(n.Right)`.
+	calls := maxSelfCallsInStmts(fn.Body.List, fnObj, info)
+	if len(calls) >= 2 && !isDisjointChildTraversal(calls, info) {
+		pos := fset.Position(calls[0].Pos())
+		ff.GoIssues = append(ff.GoIssues, GoIssue{
+			Kind: "exponential-recursion", Rule: "exponential-recursion",
+			Symbol: fnName, Line: pos.Line, Col: pos.Column - 1,
+			Message: fmt.Sprintf("Function %q makes multiple unmemoized recursive self-calls per invocation (potential O(2^N)); add memoization or dynamic programming", fnName),
+		})
+	}
 }
 
-func collectSelfCalls(expr ast.Expr, fnObj types.Object, info *types.Info) []*ast.CallExpr {
+func maxSelfCallsInStmts(stmts []ast.Stmt, fnObj types.Object, info *types.Info) []*ast.CallExpr {
+	var seq []*ast.CallExpr
+	var best []*ast.CallExpr
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ast.IfStmt:
+			if s.Init != nil {
+				seq = append(seq, collectSelfCallsNode(s.Init, fnObj, info)...)
+			}
+			seq = append(seq, collectSelfCallsNode(s.Cond, fnObj, info)...)
+			b1 := maxSelfCallsInStmts(s.Body.List, fnObj, info)
+			var b2 []*ast.CallExpr
+			if s.Else != nil {
+				b2 = maxSelfCallsInStmts([]ast.Stmt{s.Else}, fnObj, info)
+			}
+			branchMax := b1
+			if len(b2) > len(branchMax) {
+				branchMax = b2
+			}
+			if combined := len(seq) + len(branchMax); combined > len(best) {
+				best = append(append([]*ast.CallExpr(nil), seq...), branchMax...)
+			}
+			// If neither branch returns unconditionally, both could fall through;
+			// conservatively keep only unconditional sequential calls in seq.
+		case *ast.SwitchStmt:
+			if s.Tag != nil {
+				seq = append(seq, collectSelfCallsNode(s.Tag, fnObj, info)...)
+			}
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CaseClause); ok {
+						bc := maxSelfCallsInStmts(cl.Body, fnObj, info)
+						if len(seq)+len(bc) > len(best) {
+							best = append(append([]*ast.CallExpr(nil), seq...), bc...)
+						}
+					}
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if cl, ok := cc.(*ast.CaseClause); ok {
+						bc := maxSelfCallsInStmts(cl.Body, fnObj, info)
+						if len(seq)+len(bc) > len(best) {
+							best = append(append([]*ast.CallExpr(nil), seq...), bc...)
+						}
+					}
+				}
+			}
+		case *ast.BlockStmt:
+			seq = append(seq, maxSelfCallsInStmts(s.List, fnObj, info)...)
+		case *ast.ForStmt, *ast.RangeStmt:
+			// A recursive call inside a loop is usually tree/graph DFS over children.
+			continue
+		default:
+			seq = append(seq, collectSelfCallsNode(st, fnObj, info)...)
+		}
+		if len(seq) > len(best) {
+			best = append([]*ast.CallExpr(nil), seq...)
+		}
+	}
+	return best
+}
+
+func collectSelfCallsNode(root ast.Node, fnObj types.Object, info *types.Info) []*ast.CallExpr {
+	if root == nil {
+		return nil
+	}
 	var calls []*ast.CallExpr
-	ast.Inspect(expr, func(node ast.Node) bool {
+	ast.Inspect(root, func(node ast.Node) bool {
+		if _, isLit := node.(*ast.FuncLit); isLit {
+			return false
+		}
 		call, ok := node.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		if id, ok := call.Fun.(*ast.Ident); ok && info.Uses[id] == fnObj {
-			calls = append(calls, call)
+		switch f := call.Fun.(type) {
+		case *ast.Ident:
+			if info.Uses[f] == fnObj {
+				calls = append(calls, call)
+			}
+		case *ast.SelectorExpr:
+			if info.Uses[f.Sel] == fnObj {
+				calls = append(calls, call)
+			}
 		}
 		return true
 	})

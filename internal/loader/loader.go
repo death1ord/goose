@@ -34,6 +34,8 @@ type Module struct {
 	WorkFile string
 	// Workspaces lists go.work use directories when present.
 	Workspaces []string
+	// WorkspaceModules holds parsed go.mod metadata for each go.work member module.
+	WorkspaceModules []Module
 }
 
 // Loaded is one analysis snapshot.
@@ -113,43 +115,74 @@ func FindModule(dir string) (Module, error) {
 				if _, statErr := os.Stat(filepath.Join(m.Dir, "vendor")); statErr == nil {
 					m.Vendor = true
 				}
+				m.WorkspaceModules = parseWorkspaceModules(ws)
 				return m, nil
 			}
 			cur = parent
 			continue
 		}
-		f, parseErr := modfile.Parse(candidate, data, nil)
+		parsed, parseErr := parseGoModFile(cur, candidate, data)
 		if parseErr != nil {
-			return m, fmt.Errorf("invalid go.mod at %s: %w", candidate, parseErr)
+			return m, parseErr
 		}
-		m.Path = f.Module.Mod.Path
-		m.Dir = cur
-		if f.Go != nil {
-			m.GoVersion = f.Go.Version
-		}
-		seen := map[string]bool{}
-		for _, req := range f.Require {
-			if req.Indirect {
-				continue
-			}
-			if !seen[req.Mod.Path] {
-				m.Requires = append(m.Requires, req.Mod.Path)
-			}
-			seen[req.Mod.Path] = true
-		}
-		for _, rep := range f.Replace {
-			path := rep.New.Path
-			if path != "" && !strings.HasPrefix(path, ".") && !seen[path] {
-				m.Requires = append(m.Requires, path)
-				seen[path] = true
-			}
-		}
-		if _, statErr := os.Stat(filepath.Join(cur, "vendor")); statErr == nil {
-			m.Vendor = true
-		}
+		m = parsed
 		m.WorkFile, m.Workspaces = findWork(absDir)
+		if len(m.Workspaces) > 0 {
+			m.WorkspaceModules = parseWorkspaceModules(m.Workspaces)
+		}
 		return m, nil
 	}
+}
+
+func parseGoModFile(dir, candidate string, data []byte) (Module, error) {
+	var m Module
+	f, parseErr := modfile.Parse(candidate, data, nil)
+	if parseErr != nil {
+		return m, fmt.Errorf("invalid go.mod at %s: %w", candidate, parseErr)
+	}
+	if f.Module != nil {
+		m.Path = f.Module.Mod.Path
+	}
+	m.Dir = dir
+	if f.Go != nil {
+		m.GoVersion = f.Go.Version
+	}
+	seen := map[string]bool{}
+	for _, req := range f.Require {
+		if req.Indirect {
+			continue
+		}
+		if !seen[req.Mod.Path] {
+			m.Requires = append(m.Requires, req.Mod.Path)
+			seen[req.Mod.Path] = true
+		}
+	}
+	for _, rep := range f.Replace {
+		path := rep.New.Path
+		if path != "" && !strings.HasPrefix(path, ".") && !seen[path] {
+			m.Requires = append(m.Requires, path)
+			seen[path] = true
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "vendor")); statErr == nil {
+		m.Vendor = true
+	}
+	return m, nil
+}
+
+func parseWorkspaceModules(dirs []string) []Module {
+	var out []Module
+	for _, d := range dirs {
+		candidate := filepath.Join(d, "go.mod")
+		data, err := os.ReadFile(candidate)
+		if err != nil {
+			continue
+		}
+		if sub, err := parseGoModFile(d, candidate, data); err == nil {
+			out = append(out, sub)
+		}
+	}
+	return out
 }
 
 // findWork resolves the active go.work file and its use directories, honoring

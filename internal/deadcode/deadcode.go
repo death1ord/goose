@@ -456,6 +456,34 @@ func DefaultActions(kind string) []report.Action {
 // Dependencies.
 // ---------------------------------------------------------------------------
 
+func projectModules(root facts.ModuleInfo) []facts.ModuleInfo {
+	var mods []facts.ModuleInfo
+	seenDir := map[string]bool{}
+	if root.Path != "" || len(root.Requires) > 0 {
+		mods = append(mods, root)
+		seenDir[filepath.Clean(root.Dir)] = true
+	}
+	for _, sub := range root.WorkspaceModules {
+		clean := filepath.Clean(sub.Dir)
+		if seenDir[clean] {
+			continue
+		}
+		seenDir[clean] = true
+		mods = append(mods, sub)
+	}
+	return mods
+}
+
+func relGoModPath(rootDir, modDir string) string {
+	if rootDir == "" || modDir == "" {
+		return "go.mod"
+	}
+	if rel, err := filepath.Rel(rootDir, filepath.Join(modDir, "go.mod")); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(rel)
+	}
+	return "go.mod"
+}
+
 func (r *Result) runDependencies(a *Analysis) {
 	imported := map[string][]string{}
 	for _, ff := range sortedFiles(a.Proj) {
@@ -466,54 +494,62 @@ func (r *Result) runDependencies(a *Analysis) {
 			imported[imp.Path] = append(imported[imp.Path], ff.Rel)
 		}
 	}
-	for _, req := range a.Proj.Module.Requires {
-		if a.IgnoreDependency(req) {
-			continue
-		}
-		if len(a.Proj.Module.Path) > 0 && (req == a.Proj.Module.Path || strings.HasPrefix(req, a.Proj.Module.Path+"/")) {
-			continue
-		}
-		used := false
-		for ipath := range imported {
-			if ipath == req || strings.HasPrefix(ipath, req+"/") {
-				used = true
-				break
-			}
-		}
-		if used {
-			continue
-		}
-		rule := "unused-dependencies"
-		kind := "unused-dependency"
-		if testOnlyImport(a, req) {
-			rule = "unused-test-dependencies"
-			kind = "unused-test-dependency"
-		}
-		sev := a.Cfg.RuleSeverity(rule, "go.mod")
-		if sev == config.Off {
-			continue
-		}
-		line, col := locateGoModLine(a.Proj.Module.Dir, req)
-		msg := fmt.Sprintf("Module %s is required but never imported", req)
-		if kind == "unused-test-dependency" {
-			msg = fmt.Sprintf("Module %s is required in production but imported only in tests", req)
-		}
-		f := &report.Finding{
-			Kind: kind, Rule: rule, Path: "go.mod", Line: line, Col: col,
-			Message:  msg,
-			Severity: sev,
-			ID:       report.Fingerprint(kind, "go.mod", req),
-			Extra:    map[string]any{"package_name": req, "location": "require"},
-			Actions: []report.Action{{
-				Type:        "remove-dependency",
-				Description: "Drop the require entry, or run go mod tidy.",
-				AutoFixable: true,
-				Extra:       map[string]any{"package": req},
-			}},
-		}
-		r.Findings = append(r.Findings, f)
+	mods := projectModules(a.Proj.Module)
+	rootDir := a.Cfg.Root
+	if rootDir == "" {
+		rootDir = a.Proj.Module.Dir
 	}
-	r.reportUnlisted(a, imported)
+	for _, mod := range mods {
+		goModRel := relGoModPath(rootDir, mod.Dir)
+		for _, req := range mod.Requires {
+			if a.IgnoreDependency(req) {
+				continue
+			}
+			if len(mod.Path) > 0 && (req == mod.Path || strings.HasPrefix(req, mod.Path+"/")) {
+				continue
+			}
+			used := false
+			for ipath := range imported {
+				if ipath == req || strings.HasPrefix(ipath, req+"/") {
+					used = true
+					break
+				}
+			}
+			if used {
+				continue
+			}
+			rule := "unused-dependencies"
+			kind := "unused-dependency"
+			if testOnlyImport(a, req) {
+				rule = "unused-test-dependencies"
+				kind = "unused-test-dependency"
+			}
+			sev := a.Cfg.RuleSeverity(rule, goModRel)
+			if sev == config.Off {
+				continue
+			}
+			line, col := locateGoModLine(mod.Dir, req)
+			msg := fmt.Sprintf("Module %s is required but never imported", req)
+			if kind == "unused-test-dependency" {
+				msg = fmt.Sprintf("Module %s is required in production but imported only in tests", req)
+			}
+			f := &report.Finding{
+				Kind: kind, Rule: rule, Path: goModRel, Line: line, Col: col,
+				Message:  msg,
+				Severity: sev,
+				ID:       report.Fingerprint(kind, goModRel, req),
+				Extra:    map[string]any{"package_name": req, "location": "require"},
+				Actions: []report.Action{{
+					Type:        "remove-dependency",
+					Description: "Drop the require entry, or run go mod tidy.",
+					AutoFixable: goModRel == "go.mod",
+					Extra:       map[string]any{"package": req},
+				}},
+			}
+			r.Findings = append(r.Findings, f)
+		}
+	}
+	r.reportUnlisted(a, imported, mods)
 }
 
 // testOnlyImport reports whether a module appears only in test files.
@@ -592,7 +628,7 @@ func (a *Analysis) loadDiskTestImports() map[string]bool {
 	return a.diskTestImports
 }
 
-func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string) {
+func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string, mods []facts.ModuleInfo) {
 	rule := "unlisted-dependencies"
 	sev := a.Cfg.RuleSeverity(rule, "")
 	if sev == config.Off {
@@ -606,7 +642,7 @@ func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string) {
 	}
 	for ipath, files := range imported {
 		if ipath == "C" || internalPkgs[ipath] ||
-			(len(a.Proj.Module.Path) > 0 && (ipath == a.Proj.Module.Path || strings.HasPrefix(ipath, a.Proj.Module.Path+"/"))) ||
+			matchesAnyModulePath(ipath, mods) ||
 			IsStd(ipath, a.Opts.Std) {
 			continue
 		}
@@ -614,9 +650,14 @@ func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string) {
 			continue
 		}
 		covered := false
-		for _, req := range a.Proj.Module.Requires {
-			if ipath == req || strings.HasPrefix(ipath, req+"/") {
-				covered = true
+		for _, mod := range mods {
+			for _, req := range mod.Requires {
+				if ipath == req || strings.HasPrefix(ipath, req+"/") {
+					covered = true
+					break
+				}
+			}
+			if covered {
 				break
 			}
 		}
@@ -650,6 +691,15 @@ func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string) {
 			break // one finding per import path, like fallow
 		}
 	}
+}
+
+func matchesAnyModulePath(ipath string, mods []facts.ModuleInfo) bool {
+	for _, m := range mods {
+		if len(m.Path) > 0 && (ipath == m.Path || strings.HasPrefix(ipath, m.Path+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

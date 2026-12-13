@@ -14,6 +14,24 @@ import (
 )
 
 // Build collects the entity and usage view of a loaded project.
+func moduleInfoFromLoader(m loader.Module) ModuleInfo {
+	mi := ModuleInfo{
+		Path:       m.Path,
+		Dir:        m.Dir,
+		Requires:   m.Requires,
+		Vendor:     m.Vendor,
+		WorkFile:   m.WorkFile,
+		Workspaces: m.Workspaces,
+	}
+	if len(m.WorkspaceModules) > 0 {
+		mi.WorkspaceModules = make([]ModuleInfo, len(m.WorkspaceModules))
+		for i, sub := range m.WorkspaceModules {
+			mi.WorkspaceModules[i] = moduleInfoFromLoader(sub)
+		}
+	}
+	return mi
+}
+
 func Build(ld *loader.Loaded) *Project {
 	b := &builder{
 		ld:         ld,
@@ -22,14 +40,7 @@ func Build(ld *loader.Loaded) *Project {
 		fieldKeys:  map[string][]Key{},
 	}
 	b.proj = &Project{
-		Module: ModuleInfo{
-			Path:       ld.Module.Path,
-			Dir:        ld.Module.Dir,
-			Requires:   ld.Module.Requires,
-			Vendor:     ld.Module.Vendor,
-			WorkFile:   ld.Module.WorkFile,
-			Workspaces: ld.Module.Workspaces,
-		},
+		Module:             moduleInfoFromLoader(ld.Module),
 		Files:              map[string]*FileFacts{},
 		Entities:           map[Key]*Entity{},
 		Uses:               map[Key][]UseSite{},
@@ -581,6 +592,10 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 			WriteOnly: writeOnly[ident],
 		})
 	}
+	// Positional (unkeyed) struct composite literals like Pair{1, 2} depend on
+	// every initialized field's existence to compile, even though no field
+	// identifier appears in info.Uses.
+	b.collectPositionalStructUses(e, info, selfPkgPath)
 	// Field promotion through embedding: the intermediate embedded field is
 	// used even though it never appears as an identifier.
 	for expr, sel := range info.Selections {
@@ -603,6 +618,41 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 			}
 		}
 	}
+}
+
+func (b *builder) collectPositionalStructUses(e *loader.FileEntry, info *types.Info, selfPkgPath string) {
+	if e == nil || e.Syntax == nil || info == nil {
+		return
+	}
+	ast.Inspect(e.Syntax, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || len(lit.Elts) == 0 {
+			return true
+		}
+		// Only unkeyed (positional) struct literals omit field identifiers from info.Uses.
+		if _, keyed := lit.Elts[0].(*ast.KeyValueExpr); keyed {
+			return true
+		}
+		st := structOf(info.TypeOf(lit))
+		if st == nil {
+			return true
+		}
+		pos := b.ld.Fset.Position(lit.Pos())
+		for i := 0; i < len(lit.Elts) && i < st.NumFields(); i++ {
+			fieldObj := st.Field(i)
+			key, ok := b.resolveObjKey(fieldObj)
+			if !ok || key == "" {
+				continue
+			}
+			b.recordUse(UseSite{
+				Key: key, File: pos.Filename, PkgPath: selfPkgPath,
+				Line: pos.Line, Off: pos.Offset, Kind: "field",
+				FromTest: e.InTest, SelfPackage: key.Pkg() == selfPkgPath,
+				WriteOnly: true,
+			})
+		}
+		return true
+	})
 }
 
 func (b *builder) recordUse(u UseSite) {

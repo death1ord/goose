@@ -271,12 +271,13 @@ type Project struct {
 
 // ModuleInfo restates loader.Module so facts has no import cycle concerns.
 type ModuleInfo struct {
-	Path       string
-	Dir        string
-	Requires   []string
-	Vendor     bool
-	WorkFile   string
-	Workspaces []string
+	Path             string
+	Dir              string
+	Requires         []string
+	Vendor           bool
+	WorkFile         string
+	Workspaces       []string
+	WorkspaceModules []ModuleInfo
 }
 
 // Entity returns the named entity or nil.

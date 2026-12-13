@@ -502,7 +502,7 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 						escapedObjs[obj] = true
 					}
 				}
-				if sel, ok := arg.(*ast.SelectorExpr); ok {
+				if sel, ok := arg.(*ast.SelectorExpr); ok && isResourceSelectorEscape(sel, x, info) {
 					if rootObj := rootIdentObj(sel, info); rootObj != nil {
 						escapedObjs[rootObj] = true
 					}
@@ -515,7 +515,7 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 						escapedObjs[obj] = true
 					}
 				}
-				if sel, ok := res.(*ast.SelectorExpr); ok {
+				if sel, ok := res.(*ast.SelectorExpr); ok && isResourceSelectorReturnEscape(sel, info) {
 					if rootObj := rootIdentObj(sel, info); rootObj != nil {
 						escapedObjs[rootObj] = true
 					}
@@ -605,6 +605,62 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 		}
 		return true
 	})
+}
+
+// isResourceSelectorReturnEscape returns true when returning a selector like
+// `resp.Body` (whose type implements io.Closer or is a cancel func) transfers
+// ownership to the caller, while returning `resp.StatusCode` (int) does NOT.
+func isResourceSelectorReturnEscape(sel *ast.SelectorExpr, info *types.Info) bool {
+	if sel == nil || info == nil {
+		return false
+	}
+	if sel.Sel.Name == "Body" {
+		return true
+	}
+	return isCloserOrCancelType(info.TypeOf(sel))
+}
+
+// isResourceSelectorEscape returns true when passing a selector like `resp.Body`
+// to a helper function that may close it (excluding known non-closing readers
+// like io.ReadAll, io.Copy, json.NewDecoder, and bufio.NewScanner).
+func isResourceSelectorEscape(sel *ast.SelectorExpr, call *ast.CallExpr, info *types.Info) bool {
+	if !isResourceSelectorReturnEscape(sel, info) {
+		return false
+	}
+	pkgPath, name := resolveCalleePkgAndName(call, info)
+	switch pkgPath {
+	case "io":
+		if name == "ReadAll" || name == "Copy" || name == "CopyN" || name == "CopyBuffer" || name == "LimitReader" {
+			return false
+		}
+	case "encoding/json", "encoding/xml":
+		if name == "NewDecoder" {
+			return false
+		}
+	case "bufio":
+		if name == "NewReader" || name == "NewReaderSize" || name == "NewScanner" {
+			return false
+		}
+	}
+	return true
+}
+
+func isCloserOrCancelType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	s := t.String()
+	if s == "context.CancelFunc" || s == "*net/http.Response" || s == "*database/sql.Rows" || s == "io.ReadCloser" || s == "io.Closer" {
+		return true
+	}
+	if iface, ok := types.Unalias(t).Underlying().(*types.Interface); ok {
+		for i := 0; i < iface.NumMethods(); i++ {
+			if iface.Method(i).Name() == "Close" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *builder) checkNilErrorInterface(fn *ast.FuncDecl, fnName string, ff *FileFacts, info *types.Info, fset *token.FileSet) {

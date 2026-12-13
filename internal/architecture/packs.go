@@ -327,15 +327,17 @@ func (a *Analysis) bannedCalls(pack *RulePack, rl *PackRule, sev config.Severity
 				return
 			}
 			rel := ff.Rel
+			msg := policyMessage(rl, fmt.Sprintf("call %s", name))
 			out = append(out, &report.Finding{
 				Kind: "policy-violation", Rule: "policy-violation",
 				Path: rel, Line: line, Col: col,
-				Message:  policyMessage(rl, fmt.Sprintf("call %s", name)),
+				Message:  msg,
 				Severity: sev,
 				ID:       report.Fingerprint("policy-violation", rel, pack.Name+"/"+rl.ID, fmt.Sprint(line)),
 				Extra: map[string]any{
 					"pack": pack.Name, "rule_id": rl.ID, "matched": name,
-					"rule": "policy-violation:" + pack.Name + "/" + rl.ID,
+					"rule":    "policy-violation:" + pack.Name + "/" + rl.ID,
+					"message": msg,
 				},
 			})
 		})
@@ -343,9 +345,7 @@ func (a *Analysis) bannedCalls(pack *RulePack, rl *PackRule, sev config.Severity
 	return out
 }
 
-// walkCalls visits every call expression in a file, resolving the callee to a
-// selector name like "os.Exit" or a bare name like "eval".
-func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(name string, line, col int)) {
+func (a *Analysis) syntaxTree(ff *facts.FileFacts) *ast.File {
 	fset := a.Proj.Fset
 	if fset == nil {
 		fset = token.NewFileSet()
@@ -360,9 +360,17 @@ func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(name string, line, col
 			}
 		}
 	}
+	return tree
+}
+
+// walkCalls visits every call expression in a file, resolving the callee to a
+// selector name like "os.Exit" or a bare name like "eval".
+func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(name string, line, col int)) {
+	tree := a.syntaxTree(ff)
 	if tree == nil {
 		return
 	}
+	fset := a.Proj.Fset
 	ast.Inspect(tree, func(n ast.Node) bool {
 		ce, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -406,23 +414,92 @@ func (a *Analysis) bannedImports(pack *RulePack, rl *PackRule, sev config.Severi
 			if !matched {
 				continue
 			}
-			if len(rl.AllowNames) > 0 && imp.Name != "" && contains(rl.AllowNames, imp.Name) {
+			if len(rl.AllowNames) > 0 && a.importAllowedByNames(ff, imp, rl.AllowNames) {
 				continue
 			}
+			msg := policyMessage(rl, fmt.Sprintf("import %s", imp.Path))
 			out = append(out, &report.Finding{
 				Kind: "policy-violation", Rule: "policy-violation",
 				Path: ff.Rel, Line: imp.Line, Col: imp.Col,
-				Message:  policyMessage(rl, fmt.Sprintf("import %s", imp.Path)),
+				Message:  msg,
 				Severity: sev,
 				ID:       report.Fingerprint("policy-violation", ff.Rel, pack.Name+"/"+rl.ID, imp.Path),
 				Extra: map[string]any{
 					"pack": pack.Name, "rule_id": rl.ID, "matched": imp.Path,
-					"rule": "policy-violation:" + pack.Name + "/" + rl.ID,
+					"rule":    "policy-violation:" + pack.Name + "/" + rl.ID,
+					"message": msg,
 				},
 			})
 		}
 	}
 	return out
+}
+
+func (a *Analysis) importAllowedByNames(ff *facts.FileFacts, imp facts.ImportInfo, allowNames []string) bool {
+	if imp.Name == "_" || imp.Name == "." {
+		return false
+	}
+	if imp.Name != "" && contains(allowNames, imp.Name) {
+		return true
+	}
+	local := importLocalIdent(imp)
+	if local == "" {
+		return false
+	}
+	tree := a.syntaxTree(ff)
+	if tree == nil {
+		return false
+	}
+	used := 0
+	allAllowed := true
+	ast.Inspect(tree, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok || id.Name != local {
+			return true
+		}
+		used++
+		if !contains(allowNames, sel.Sel.Name) {
+			allAllowed = false
+			return false
+		}
+		return true
+	})
+	return used > 0 && allAllowed
+}
+
+func importLocalIdent(imp facts.ImportInfo) string {
+	if imp.Name != "" {
+		return imp.Name
+	}
+	parts := strings.Split(imp.Path, "/")
+	if len(parts) == 0 {
+		return ""
+	}
+	last := parts[len(parts)-1]
+	// Handle /v2, /v3 semantic import versioning paths.
+	if len(last) >= 2 && last[0] == 'v' && isAllDigits(last[1:]) && len(parts) >= 2 {
+		last = parts[len(parts)-2]
+	}
+	if idx := strings.Index(last, "."); idx > 0 {
+		last = last[:idx]
+	}
+	if idx := strings.LastIndex(last, "-"); idx >= 0 && idx+1 < len(last) {
+		last = last[idx+1:]
+	}
+	return last
+}
+
+func isAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func (a *Analysis) bannedExports(pack *RulePack, rl *PackRule, sev config.Severity, exportedByPkg map[string][]*facts.Entity, inZone func(string) bool) []*report.Finding {
@@ -452,16 +529,18 @@ func (a *Analysis) bannedExports(pack *RulePack, rl *PackRule, sev config.Severi
 				if !inZone(rel) {
 					continue
 				}
+				msg := policyMessage(rl, fmt.Sprintf("export %s", e.Name))
 				out = append(out, &report.Finding{
 					Kind: "policy-violation", Rule: "policy-violation",
 					Path: rel, Line: sp.StartLine,
-					Message:  policyMessage(rl, fmt.Sprintf("export %s", e.Name)),
+					Message:  msg,
 					Severity: sev,
 					ID:       report.Fingerprint("policy-violation", rel, pack.Name+"/"+rl.ID, e.Name),
 					Extra: map[string]any{
 						"pack": pack.Name, "rule_id": rl.ID, "matched": e.Name,
-						"symbol": e.Name,
-						"rule":   "policy-violation:" + pack.Name + "/" + rl.ID,
+						"symbol":  e.Name,
+						"rule":    "policy-violation:" + pack.Name + "/" + rl.ID,
+						"message": msg,
 					},
 				})
 			}

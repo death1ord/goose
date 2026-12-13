@@ -144,6 +144,29 @@ func BadIndexedLinearSearch(a, b []string) int {
 	return hits
 }
 
+func BadMixedIndexRangeSearch(a, b []string) int {
+	hits := 0
+	for i := 0; i < len(a); i++ {
+		for _, y := range b {
+			if a[i] == y {
+				hits++
+				break
+			}
+		}
+	}
+	return hits
+}
+
+func BadContainsFuncInLoop(a, b []string) int {
+	hits := 0
+	for _, x := range a {
+		if slices.ContainsFunc(b, func(y string) bool { return y == x }) {
+			hits++
+		}
+	}
+	return hits
+}
+
 // 2. slice-prepend-in-loop
 func BadPrepend(xs []int) []int {
 	var out []int
@@ -311,6 +334,12 @@ func GoodSyncPool(p *sync.Pool, buf *bytes.Buffer) {
 	}
 }
 
+func BadPoolUnrelatedCap(p *sync.Pool, buf *bytes.Buffer, other []int) int {
+	n := cap(other)
+	p.Put(buf)
+	return n
+}
+
 // 11. range-val-copy (plus generic type-param safety regression test)
 type GenericBox[T any] struct {
 	A bool
@@ -356,6 +385,32 @@ func GoodLockFast(mu *sync.Mutex, dst *int) {
 	mu.Unlock()
 	time.Sleep(time.Millisecond)
 }
+
+func GoodEarlyUnlockBeforeIO(mu *sync.Mutex, url string, cond bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	if cond {
+		mu.Unlock()
+		_, _ = http.Get(url)
+		mu.Lock()
+		return
+	}
+}
+
+func BadHTTPStatusCodeReturn(url string) int {
+	resp, err := http.Get(url)
+	if err != nil {
+		return 0
+	}
+	return resp.StatusCode
+}
+
+type PositionalPair struct {
+	A int
+	B int
+}
+
+func MakePositionalPair() PositionalPair { return PositionalPair{1, 2} }
 
 // 13. unbounded-goroutine-loop + good bounded
 func BadUnboundedGo(xs []int) {
@@ -406,6 +461,24 @@ func GoodTreeDFS(n *TreeNode) int {
 	return 1 + GoodTreeDFS(n.Left) + GoodTreeDFS(n.Right)
 }
 
+func BadSplitVarFib(n int) int {
+	if n <= 1 {
+		return n
+	}
+	a := BadSplitVarFib(n - 1)
+	b := BadSplitVarFib(n - 2)
+	return a + b
+}
+
+type FibSolver struct{}
+
+func (s *FibSolver) BadMethodFib(n int) int {
+	if n <= 1 {
+		return n
+	}
+	return s.BadMethodFib(n-1) + s.BadMethodFib(n-2)
+}
+
 // 16. json-roundtrip-clone
 func BadJSONClone(in SmallItem) SmallItem {
 	raw, _ := json.Marshal(in)
@@ -436,6 +509,8 @@ func main() {
 	_ = gr.Get()
 	_ = BadLinearSearch([]string{"a"}, []string{"a"})
 	_ = BadIndexedLinearSearch([]string{"a"}, []string{"a"})
+	_ = BadMixedIndexRangeSearch([]string{"a"}, []string{"a"})
+	_ = BadContainsFuncInLoop([]string{"a"}, []string{"a"})
 	_ = BadPrepend([]int{1, 2})
 	_ = BadQueue([]int{1})
 	_ = BadQueueShift([]int{1})
@@ -454,6 +529,7 @@ func main() {
 	var p sync.Pool
 	BadSyncPool(&p, &bytes.Buffer{})
 	GoodSyncPool(&p, &bytes.Buffer{})
+	_ = BadPoolUnrelatedCap(&p, &bytes.Buffer{}, []int{1})
 	_ = BadRangeValCopy([]BigStruct{{}})
 	_ = GenericBox[int]{A: true, V: 1, B: false}
 	_ = GenericRange([]int{1, 2})
@@ -462,12 +538,18 @@ func main() {
 	_ = BadLockDiskIO(&mu)
 	n := 0
 	GoodLockFast(&mu, &n)
+	GoodEarlyUnlockBeforeIO(&mu, "http://example.com", true)
+	_ = BadHTTPStatusCodeReturn("http://example.com")
+	_ = MakePositionalPair().A
 	BadUnboundedGo([]int{1})
 	GoodBoundedGo([]int{1})
 	_ = BadReflectEqual(SmallItem{}, SmallItem{}, []int{1}, []int{1})
 	_ = BadFib(5)
 	_ = GoodMemoFib(5, map[int]int{})
 	_ = GoodTreeDFS(&TreeNode{Val: 1})
+	_ = BadSplitVarFib(5)
+	var fs FibSolver
+	_ = fs.BadMethodFib(5)
 	_ = BadJSONClone(SmallItem{ID: 1})
 	_ = BadMapBoolSet([]string{"a"})
 }
@@ -538,10 +620,16 @@ func main() {
 	}{
 		{"compile-in-loop", "BadCompileInIfInit"},
 		{"linear-search-in-loop", "BadIndexedLinearSearch"},
+		{"linear-search-in-loop", "BadMixedIndexRangeSearch"},
+		{"linear-search-in-loop", "BadContainsFuncInLoop"},
 		{"slice-queue-shift", "BadQueueCopyShift"},
 		{"slice-queue-shift", "BadQueuePtrDrain"},
 		{"lock-held-across-io", "BadLockDiskIO"},
 		{"rwmutex-never-rlocked", "EmbeddedBadRW.RWMutex"},
+		{"bad-sync-pool", "BadPoolUnrelatedCap"},
+		{"exponential-recursion", "BadSplitVarFib"},
+		{"exponential-recursion", "BadMethodFib"},
+		{"unclosed-body", "BadHTTPStatusCodeReturn"},
 	} {
 		if !hasSym(req.kind, req.sym) {
 			t.Errorf("expected finding %s for %s, got %v", req.kind, req.sym, byKind[req.kind])
@@ -557,12 +645,14 @@ func main() {
 		{"compile-in-loop", "GoodPrecompiledRegexp"},
 		{"bad-sync-pool", "GoodSyncPool"},
 		{"lock-held-across-io", "GoodLockFast"},
+		{"lock-held-across-io", "GoodEarlyUnlockBeforeIO"},
 		{"unbounded-goroutine-loop", "GoodBoundedGo"},
 		{"exponential-recursion", "GoodMemoFib"},
 		{"exponential-recursion", "GoodTreeDFS"},
 		{"slice-queue-shift", "GoodZeroedQueuePop"},
 		{"rwmutex-never-rlocked", "GoodRW"},
 		{"rwmutex-never-rlocked", "EmbeddedGoodRW.RWMutex"},
+		{"unused-field", "B"},
 	} {
 		for _, gotSym := range byKind[bad.kind] {
 			if gotSym == bad.sym {
