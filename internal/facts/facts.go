@@ -275,6 +275,7 @@ type ModuleInfo struct {
 	Path             string
 	Dir              string
 	Requires         []string
+	Replaces         []string
 	Vendor           bool
 	WorkFile         string
 	Workspaces       []string
