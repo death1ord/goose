@@ -419,6 +419,7 @@ type Config struct {
 	Cache                Cache                `json:"cache"`
 	Regression           Regression           `json:"regression"`
 	Analysis             AnalysisTuning       `json:"analysis"`
+	BuildTags            []string             `json:"buildTags"`
 	FailOnParseError     bool                 `json:"failOnParseError"`
 
 	// Resolved at load time, not part of the document.
