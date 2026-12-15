@@ -176,6 +176,38 @@ func TestLoadSyntaxAndBuildParity(t *testing.T) {
 	}
 }
 
+func TestBuildTagsReachLoader(t *testing.T) {
+	tmp := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(tmp, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/tagtest\n\ngo 1.22\n")
+	write("main.go", "package main\n\nfunc main() {}\n")
+	write("extra.go", "//go:build integration\n\npackage main\n\nfunc extra() {}\n")
+
+	cfg := config.Defaults()
+	cfg.Root = tmp
+	cfg.NoCache = true
+	for _, tags := range [][]string{nil, {"integration"}} {
+		cfg.BuildTags = tags
+		want := 1 + len(tags)
+		full, err := LoadAndBuild(context.Background(), cfg, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		syn, err := LoadSyntaxAndBuild(context.Background(), cfg, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(full.Proj.Files) != want || len(syn.Proj.Files) != want {
+			t.Errorf("tags %v: files full=%d syntax=%d, want %d", tags, len(full.Proj.Files), len(syn.Proj.Files), want)
+		}
+	}
+}
+
 func TestCacheBustingVectors(t *testing.T) {
 	tmp := t.TempDir()
 	cacheDir := filepath.Join(t.TempDir(), "cache")
@@ -228,6 +260,12 @@ replace example.com/localdep => ./localdep
 		t.Errorf("changing GOFLAGS env did not bust cache key")
 	}
 	t.Setenv("GOFLAGS", "")
+
+	// 3b. Build tags from --tags / buildTags must bust key.
+	kTags, err := computeCacheKey(tmp, true, 256, "integration")
+	if err != nil || kTags == kBase {
+		t.Errorf("build tags did not bust cache key")
+	}
 
 	// 4. Modifying a file inside a local `replace => ./localdep` directory (with its own go.mod) must bust key.
 	write("localdep/dep.go", "package localdep\n\nfunc Val() int { return 2 }\n")
