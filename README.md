@@ -167,7 +167,10 @@ Global: `--format` (+ `review-github`/`review-gitlab` envelope formats),
 `2w`), `--group-by`/`--group`, `--lean` (+`--full-tables`) for the trimmed
 JSON profile, `--threads`, `--max-file-size`, `--min-score`,
 `--min-severity`, `--score`, `--trend`, `--save-snapshot`, `--coverage`,
-`--coverage-gaps`, `--explain`, `--output-file`, `--sarif-file`.
+`--coverage-gaps`, `--explain`, `--output-file`, `--sarif-file`,
+`--tags` (comma-separated build tags; also the `buildTags` config key or
+`GOFLAGS=-tags=...`). Whatever the tags, `unused-dependencies` counts imports
+from every `.go` file except `//go:build ignore` ones, as `go mod tidy` does.
 
 ## Exit codes
 
