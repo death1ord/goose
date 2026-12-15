@@ -699,6 +699,87 @@ func init() {
 	}
 }
 
+// A directory with a package and its external test package: the uses in a
+// tag-excluded external test go to the right package on every run.
+func TestInactiveExternalTestCreditsBothPackages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":  "module testmod\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"testmod/store\"\n\nfunc main() { _ = store.New().Get() }\n",
+		"store/store.go": `package store
+
+type S struct{ x int }
+
+func New() *S { return &S{} }
+
+func (s *S) Get() int { return s.x }
+
+// SetX is called only by the integration test.
+func (s *S) SetX(v int) { s.x = v }
+
+func (s *S) Reset() { s.x = 0 }
+
+// Version is called only by the dot-import test.
+func Version() string { return "1" }
+`,
+		"store/new_test.go": `package store_test
+
+import (
+	"testing"
+
+	"testmod/store"
+)
+
+func TestNew(t *testing.T) { _ = store.New() }
+
+// newFixture is called only by the integration test.
+func newFixture() *store.S { return store.New() }
+`,
+		"store/set_integration_test.go": `//go:build integration
+
+package store_test
+
+import "testing"
+
+func TestSet(t *testing.T) {
+	s := newFixture()
+	s.SetX(1)
+}
+`,
+		"store/dot_integration_test.go": `//go:build integration
+
+package store_test
+
+import (
+	"testing"
+
+	. "testmod/store"
+)
+
+func TestVersion(t *testing.T) { _ = Version() }
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+
+	doc, _ := runAnalysis(t, dir)
+	kinds := kindsBySymbol(doc)
+	for _, keep := range []string{"store/store.go:SetX", "store/new_test.go:newFixture", "store/store.go:Version"} {
+		if got, bad := kinds[keep]; bad {
+			t.Errorf("%s is used by the integration test, got %q", keep, got)
+		}
+	}
+	if got := kinds["store/store.go:Reset"]; got != "unused-method" {
+		t.Errorf("Reset has no callers and should be unused-method, got %q", got)
+	}
+}
+
 func TestGoSpecificDeadCodeAndAPIRules(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")
