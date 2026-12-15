@@ -37,7 +37,7 @@ type Options struct {
 	// FixExports allows goose fix to auto-remove exported symbols and files
 	// outside internal/ and main packages.
 	FixExports bool
-	// ShowCascade lists findings that an unused file would otherwise hide.
+	// ShowCascade lists findings that an unused file or type would otherwise hide.
 	ShowCascade bool
 	// Std is the resolved Go standard-library package set. When nil, deadcode
 	// falls back to the dot-in-first-element heuristic.
@@ -163,6 +163,14 @@ func Run(a *Analysis) *Result {
 	publicTypes, publicEmbedded := a.computePublicSurface(entries)
 	live := a.computeLiveEntities(entries, publicTypes, publicEmbedded)
 	fixExports := a.Opts.FixExports || a.Cfg.Fix.IncludeExports
+	// Fields and methods of a type reported as unused go with it, like the
+	// symbols of an unused file.
+	type member struct {
+		f     *report.Finding
+		owner string
+	}
+	deadTypes := map[string]bool{}
+	var members []member
 	for _, e := range sortedEntities(a.Proj) {
 		if e.Local || e.InterfaceMethod {
 			continue
@@ -217,7 +225,19 @@ func Run(a *Analysis) *Result {
 			f.Hidden = true
 			r.CascadeHidden++
 		}
+		switch e.Kind {
+		case facts.KindType:
+			deadTypes[e.PkgPath+"."+e.Name] = true
+		case facts.KindField, facts.KindMethod:
+			members = append(members, member{f, e.PkgPath + "." + e.Recv})
+		}
 		r.Findings = append(r.Findings, f)
+	}
+	for _, m := range members {
+		if !m.f.Hidden && deadTypes[m.owner] && !a.Opts.ShowCascade {
+			m.f.Hidden = true
+			r.CascadeHidden++
+		}
 	}
 
 	// 3. Dependencies, imports, and API rules.
