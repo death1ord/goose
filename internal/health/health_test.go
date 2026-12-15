@@ -208,3 +208,49 @@ func TestSortedFilesSkipsGeneratedAndHealthIgnore(t *testing.T) {
 		t.Fatalf("expected only a.go after filtering generated + health.ignore, got %+v", got)
 	}
 }
+
+func TestEstimatedCrapAloneRaisesNoFinding(t *testing.T) {
+	// Neither function is called, so the static estimate gives 0% coverage.
+	proj := &facts.Project{
+		Files: map[string]*facts.FileFacts{
+			"/repo/main.go": {
+				Path:     "/repo/main.go",
+				Rel:      "main.go",
+				Entities: []facts.Key{"main.main", "main.branchy"},
+			},
+		},
+		Entities: map[facts.Key]*facts.Entity{
+			// CRAP 7^2+7 = 56 >= 30, cyclomatic and cognitive under ceiling.
+			"main.main": {Key: "main.main", Name: "main", File: "/repo/main.go", Line: 1,
+				Func: &facts.FuncInfo{Cyclomatic: 7, Cognitive: 6, Loc: 16}},
+			// Over the cyclomatic ceiling as well as CRAP.
+			"main.branchy": {Key: "main.branchy", Name: "branchy", File: "/repo/main.go", Line: 20,
+				Func: &facts.FuncInfo{Cyclomatic: 25, Cognitive: 6, Loc: 40}},
+		},
+	}
+	names := func(cov *Coverage) map[string][]string {
+		r := &Result{}
+		r.computeFindings(Input{Facts: proj, Cfg: config.Defaults(), Cov: cov})
+		got := map[string][]string{}
+		for _, f := range r.Findings {
+			got[f.Name] = f.Exceeded
+		}
+		return got
+	}
+
+	est := names(nil)
+	if _, ok := est["main"]; ok {
+		t.Errorf("estimated CRAP alone must not raise a finding, got %v", est)
+	}
+	if ex := est["branchy"]; len(ex) != 2 || ex[0] != "cyclomatic" || ex[1] != "crap" {
+		t.Errorf("branchy: want exceeded [cyclomatic crap] without coverage, got %v", est)
+	}
+
+	// A profile that measures main at 0% makes its CRAP exact.
+	cov := &Coverage{Blocks: map[string][]Block{
+		"main.go": {{StartLine: 1, EndLine: 16, NumStmt: 10, Count: 0}},
+	}}
+	if ex := names(cov)["main"]; len(ex) != 1 || ex[0] != "crap" {
+		t.Errorf("main: want exceeded [crap] with a coverage profile, got %v", ex)
+	}
+}
