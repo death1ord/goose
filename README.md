@@ -279,6 +279,7 @@ Stale or unmatched suppression comments are automatically flagged under `stale-s
 | `unused-constants` / `unused-variables` | `error` | Unused package-level constants or variables. |
 | `unused-dependencies` / `unlisted-dependencies` / `unresolved-imports` | `error` | Direct `go.mod` requires never imported (respecting build tags, Go 1.24 `tool` directives, and transitive MVS/CVE pins), unlisted imports, or unresolvable imports. |
 | `unused-test-dependencies` | `off` | Opt-in (`--production`): `go.mod` requires used only by `_test.go` files (disabled by default since Go `go.mod` has no `devDependencies`). |
+| `indirect-dependencies` | `warn` | Imports of a module that `go.mod` requires only as `// indirect`; `go mod tidy` fixes them. |
 | `stale-suppressions` | `warn` | `goose-ignore-*` comments that no longer match any finding. |
 | `duplicate-exports`, `private-type-leaks`, `deprecated-exports-in-use`, `write-only-fields`, `write-only-variables`, `can-be-unexported`, `unused-interface-methods`, `unused-parameters`, `unused-receivers`, `struct-padding` | `off` | Opt-in dead-code, API hygiene, and struct layout checks. |
 
