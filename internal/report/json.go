@@ -3,7 +3,7 @@ package report
 import (
 	"strings"
 
-	"goose/internal/config"
+	"github.com/death1ord/goose/internal/config"
 )
 
 // Options controls rendering.

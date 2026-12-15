@@ -18,9 +18,9 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // Mode is the normalization level, from strictest to loosest.

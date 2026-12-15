@@ -8,9 +8,9 @@ import (
 
 	"golang.org/x/mod/modfile"
 
-	"goose/internal/config"
-	"goose/internal/engine"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/engine"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // buildOwnership resolves --group-by the way fallow does: directory always

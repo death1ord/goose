@@ -1,4 +1,4 @@
-module goose
+module github.com/death1ord/goose
 
 go 1.26.0
 

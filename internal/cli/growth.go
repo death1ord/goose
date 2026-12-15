@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/gitx"
+	"github.com/death1ord/goose/internal/gitx"
 )
 
 // baselineGrowth implements the --fail-on-baseline-growth ratchet: a change

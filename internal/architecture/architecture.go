@@ -8,10 +8,10 @@ import (
 	"go/ast"
 	"strings"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/graph"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/graph"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // Options select which architecture groups run, matching the --cycles,

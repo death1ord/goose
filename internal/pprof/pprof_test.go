@@ -7,8 +7,8 @@ import (
 	rpprof "runtime/pprof"
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/report"
 )
 
 //go:noinline

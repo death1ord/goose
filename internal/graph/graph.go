@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/config"
-	"goose/internal/facts"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
 )
 
 // Graph is the project's package import graph.

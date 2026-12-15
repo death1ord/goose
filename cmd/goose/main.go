@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"goose/internal/cli"
+	"github.com/death1ord/goose/internal/cli"
 )
 
 func main() {

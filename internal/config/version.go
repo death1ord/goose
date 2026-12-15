@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/version"
 )
 
 // Version returns the running fallow version for minimumVersion checks.

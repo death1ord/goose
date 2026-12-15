@@ -18,7 +18,7 @@ import (
 
 	"golang.org/x/mod/modfile"
 
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // Target is one planned removal.

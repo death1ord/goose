@@ -3,7 +3,7 @@ package config
 import (
 	"strings"
 
-	"goose/internal/glob"
+	"github.com/death1ord/goose/internal/glob"
 )
 
 // ruleDefaults holds the canonical goose rule names and their defaults.

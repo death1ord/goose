@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"goose/internal/architecture"
-	"goose/internal/config"
-	"goose/internal/deadcode"
-	"goose/internal/facts"
-	"goose/internal/health"
+	"github.com/death1ord/goose/internal/architecture"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/deadcode"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/health"
 )
 
 func TestIsStdPathGoroot(t *testing.T) {

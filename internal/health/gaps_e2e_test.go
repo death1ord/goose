@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/loader"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/loader"
 )
 
 func writeGapsModule(t *testing.T) string {

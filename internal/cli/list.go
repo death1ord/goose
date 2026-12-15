@@ -7,9 +7,9 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/architecture"
-	"goose/internal/report"
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/architecture"
+	"github.com/death1ord/goose/internal/report"
+	"github.com/death1ord/goose/internal/version"
 )
 
 // runList implements goose list: a read-only project inventory (files,

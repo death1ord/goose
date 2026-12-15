@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/glob"
+	"github.com/death1ord/goose/internal/glob"
 )
 
 // --group-by modes mirror fallow: owner (CODEOWNERS), directory (first path

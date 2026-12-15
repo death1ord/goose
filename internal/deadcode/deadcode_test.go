@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/graph"
-	"goose/internal/loader"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/graph"
+	"github.com/death1ord/goose/internal/loader"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // writeModule lays down a small Go module for analyzer integration tests.

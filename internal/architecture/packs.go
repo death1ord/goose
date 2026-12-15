@@ -12,9 +12,9 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // RulePack is a declarative policy pack listed in the rulePacks config key.

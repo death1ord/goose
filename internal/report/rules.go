@@ -3,7 +3,7 @@ package report
 import (
 	"strings"
 
-	"goose/internal/config"
+	"github.com/death1ord/goose/internal/config"
 )
 
 // kindToRule maps finding kinds to canonical rule names where Plural is not

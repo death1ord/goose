@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/report"
 )
 
 func TestBuildClassifiesTargets(t *testing.T) {

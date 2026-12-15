@@ -12,17 +12,17 @@ import (
 	"strings"
 	"time"
 
-	"goose/internal/architecture"
-	"goose/internal/config"
-	"goose/internal/deadcode"
-	"goose/internal/dupes"
-	"goose/internal/engine"
-	goosefix "goose/internal/fix"
-	"goose/internal/gitx"
-	"goose/internal/health"
-	"goose/internal/pprof"
-	"goose/internal/report"
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/architecture"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/deadcode"
+	"github.com/death1ord/goose/internal/dupes"
+	"github.com/death1ord/goose/internal/engine"
+	goosefix "github.com/death1ord/goose/internal/fix"
+	"github.com/death1ord/goose/internal/gitx"
+	"github.com/death1ord/goose/internal/health"
+	"github.com/death1ord/goose/internal/pprof"
+	"github.com/death1ord/goose/internal/report"
+	"github.com/death1ord/goose/internal/version"
 )
 
 // Command is one subcommand.

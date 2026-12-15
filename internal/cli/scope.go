@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"goose/internal/engine"
+	"github.com/death1ord/goose/internal/engine"
 )
 
 // changedScope resolves the set of paths a run is scoped to. A nil result

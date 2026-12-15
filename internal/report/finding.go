@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/config"
+	"github.com/death1ord/goose/internal/config"
 )
 
 // Action is one suggested follow-up on a finding. Agents and scripts act on

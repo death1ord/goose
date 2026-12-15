@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"goose/internal/loader"
+	"github.com/death1ord/goose/internal/loader"
 )
 
 var (

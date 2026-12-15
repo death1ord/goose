@@ -12,16 +12,16 @@ import (
 
 	"go/ast"
 
-	"goose/internal/architecture"
-	"goose/internal/config"
-	"goose/internal/deadcode"
-	"goose/internal/dupes"
-	"goose/internal/facts"
-	"goose/internal/gitx"
-	"goose/internal/graph"
-	"goose/internal/health"
-	"goose/internal/loader"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/architecture"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/deadcode"
+	"github.com/death1ord/goose/internal/dupes"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/gitx"
+	"github.com/death1ord/goose/internal/graph"
+	"github.com/death1ord/goose/internal/health"
+	"github.com/death1ord/goose/internal/loader"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // Context bundles one analysis run's shared state.

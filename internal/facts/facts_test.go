@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"goose/internal/facts"
-	"goose/internal/loader"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/loader"
 )
 
 func writeTestModule(t *testing.T, files map[string]string) string {

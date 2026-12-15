@@ -4,8 +4,8 @@ import (
 	"math"
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/facts"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
 )
 
 func TestCrapFormula(t *testing.T) {

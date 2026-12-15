@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/health"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/health"
 )
 
 func finding(kind string, sev config.Severity) *Finding {

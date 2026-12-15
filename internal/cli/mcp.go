@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync"
 
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/version"
 )
 
 type mcpRequest struct {

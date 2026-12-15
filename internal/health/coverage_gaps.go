@@ -4,8 +4,8 @@ import (
 	"math"
 	"sort"
 
-	"goose/internal/config"
-	"goose/internal/facts"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
 )
 
 // Coverage gaps answer "which runtime code does no test reach?" In Go every

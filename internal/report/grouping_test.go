@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"goose/internal/config"
+	"github.com/death1ord/goose/internal/config"
 )
 
 func TestNormalizeGroupByAliases(t *testing.T) {

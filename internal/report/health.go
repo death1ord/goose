@@ -6,9 +6,9 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/config"
-	"goose/internal/health"
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/health"
+	"github.com/death1ord/goose/internal/version"
 )
 
 // HealthView carries what the health renderers need beyond the analysis.

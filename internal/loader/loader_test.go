@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/death1ord/goose/internal/loader"
 	"golang.org/x/tools/go/packages"
-	"goose/internal/loader"
 )
 
 func TestLoaderProjectMethods(t *testing.T) {

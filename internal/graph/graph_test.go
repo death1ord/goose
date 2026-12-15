@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/facts"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
 )
 
 // project builds a facts.Project from a map of package path -> imported

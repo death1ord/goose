@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/version"
 )
 
 // SnapshotSchemaVersion is the on-disk format version of a vital signs

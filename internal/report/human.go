@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"goose/internal/config"
+	"github.com/death1ord/goose/internal/config"
 )
 
 // sectionOrder is the canonical display order of dead-code section kinds.

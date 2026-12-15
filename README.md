@@ -24,8 +24,8 @@ exact CRAP numbers).
 ## Install
 
 ```sh
-go install ./cmd/goose
-# or build locally:
+go install github.com/death1ord/goose/cmd/goose@latest
+# or build locally from a clone:
 go build -o goose ./cmd/goose
 ```
 

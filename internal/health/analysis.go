@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"goose/internal/facts"
+	"github.com/death1ord/goose/internal/facts"
 )
 
 // ---------------------------------------------------------------------------

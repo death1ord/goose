@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"goose/internal/facts"
-	"goose/internal/loader"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/loader"
 )
 
 // A promoted field whose own type is a small struct used to panic: the

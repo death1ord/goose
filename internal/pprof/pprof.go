@@ -15,8 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"goose/internal/config"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // Profile holds aggregated flat and cumulative sample weights indexed by file,

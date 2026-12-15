@@ -3,8 +3,8 @@ package architecture
 import (
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/facts"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
 )
 
 func TestClassifyFirstPatternWins(t *testing.T) {

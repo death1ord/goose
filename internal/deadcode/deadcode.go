@@ -21,11 +21,11 @@ import (
 	"strings"
 	"sync"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/glob"
-	"goose/internal/graph"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/glob"
+	"github.com/death1ord/goose/internal/graph"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // Options carry run inputs beyond config.

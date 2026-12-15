@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/report"
 )
 
 // Flags is the parsed flag set shared by every command.

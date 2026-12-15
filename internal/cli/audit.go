@@ -10,14 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"goose/internal/config"
-	"goose/internal/deadcode"
-	"goose/internal/dupes"
-	"goose/internal/engine"
-	"goose/internal/gitx"
-	"goose/internal/health"
-	"goose/internal/report"
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/deadcode"
+	"github.com/death1ord/goose/internal/dupes"
+	"github.com/death1ord/goose/internal/engine"
+	"github.com/death1ord/goose/internal/gitx"
+	"github.com/death1ord/goose/internal/health"
+	"github.com/death1ord/goose/internal/report"
+	"github.com/death1ord/goose/internal/version"
 )
 
 // auditVerdict is the pass/warn/fail decision of one audit run.

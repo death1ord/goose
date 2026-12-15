@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/graph"
-	"goose/internal/loader"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/graph"
+	"github.com/death1ord/goose/internal/loader"
 )
 
 func TestAlgorithmicAndDataStructureOptimizationChecks(t *testing.T) {

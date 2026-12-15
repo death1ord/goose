@@ -10,9 +10,9 @@ import (
 
 	"golang.org/x/mod/modfile"
 
-	"goose/internal/config"
-	"goose/internal/gitx"
-	"goose/internal/report"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/gitx"
+	"github.com/death1ord/goose/internal/report"
 )
 
 var (

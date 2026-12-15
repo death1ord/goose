@@ -21,10 +21,10 @@ import (
 
 	"golang.org/x/mod/modfile"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/loader"
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/loader"
+	"github.com/death1ord/goose/internal/version"
 )
 
 const cacheSchemaVersion = "goose-facts-cache-v12"

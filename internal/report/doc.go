@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"goose/internal/config"
-	"goose/internal/version"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/version"
 )
 
 // Diag is one workspace_diagnostics entry.

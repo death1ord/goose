@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode"
 
-	"goose/internal/loader"
+	"github.com/death1ord/goose/internal/loader"
 
 	"golang.org/x/tools/go/packages"
 )

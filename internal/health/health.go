@@ -9,9 +9,9 @@ import (
 	"sort"
 	"time"
 
-	"goose/internal/config"
-	"goose/internal/facts"
-	"goose/internal/graph"
+	"github.com/death1ord/goose/internal/config"
+	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/graph"
 )
 
 // ChurnData is the git history view one run reads. Available=false when the

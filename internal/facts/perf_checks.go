@@ -6,7 +6,7 @@ import (
 	"go/token"
 	"go/types"
 
-	"goose/internal/loader"
+	"github.com/death1ord/goose/internal/loader"
 )
 
 var amd64Sizes = types.SizesFor("gc", "amd64")
