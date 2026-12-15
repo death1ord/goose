@@ -18,6 +18,9 @@ type Graph struct {
 	Imports map[string][]string
 	// ImportedBy maps a package path to the project paths that import it.
 	ImportedBy map[string][]string
+	// NonTestImports is Imports without the edges that only _test.go files
+	// add: the graph go build sees.
+	NonTestImports map[string][]string
 	// Packages lists every project package path.
 	Packages []string
 	// External lists import paths outside the module.
@@ -26,7 +29,7 @@ type Graph struct {
 
 // Build constructs the package import graph.
 func Build(p *facts.Project) *Graph {
-	g := &Graph{Pkg: p, Imports: map[string][]string{}, ImportedBy: map[string][]string{}, External: map[string]bool{}}
+	g := &Graph{Pkg: p, Imports: map[string][]string{}, ImportedBy: map[string][]string{}, NonTestImports: map[string][]string{}, External: map[string]bool{}}
 	present := map[string]bool{}
 	for _, ff := range p.Files {
 		if !present[ff.PkgPath] {
@@ -36,6 +39,7 @@ func Build(p *facts.Project) *Graph {
 	}
 	sort.Strings(g.Packages)
 	seenEdge := map[[2]string]bool{}
+	seenNonTest := map[[2]string]bool{}
 	for _, ff := range p.Files {
 		for _, imp := range ff.Imports {
 			if !present[imp.Path] {
@@ -46,6 +50,10 @@ func Build(p *facts.Project) *Graph {
 				continue
 			}
 			edge := [2]string{ff.PkgPath, imp.Path}
+			if !ff.InTest && !seenNonTest[edge] {
+				seenNonTest[edge] = true
+				g.NonTestImports[ff.PkgPath] = append(g.NonTestImports[ff.PkgPath], imp.Path)
+			}
 			if seenEdge[edge] {
 				continue
 			}
@@ -129,7 +137,9 @@ func (g *Graph) IsTestPkg(pkg string) bool {
 }
 
 // Cycles returns every import cycle among project packages, each as a sorted
-// list of package paths forming the loop.
+// list of package paths forming the loop. It follows NonTestImports only: a
+// test binary adds one package's _test.go files, so test edges of different
+// packages never meet in one build.
 func (g *Graph) Cycles() [][]string {
 	const (
 		white = 0
@@ -147,7 +157,7 @@ func (g *Graph) Cycles() [][]string {
 		color[pkg] = gray
 		index[pkg] = len(stack)
 		stack = append(stack, pkg)
-		for _, dep := range g.Imports[pkg] {
+		for _, dep := range g.NonTestImports[pkg] {
 			switch color[dep] {
 			case white:
 				visit(dep)
