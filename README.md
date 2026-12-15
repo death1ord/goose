@@ -6,242 +6,356 @@
   <a href="https://github.com/death1ord/goose/actions/workflows/ci.yml">
     <img src="https://github.com/death1ord/goose/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" />
   </a>
+  <a href="https://github.com/death1ord/goose/releases">
+    <img src="https://img.shields.io/github/v/tag/death1ord/goose?label=release&sort=semver" alt="Release" />
+  </a>
+  <a href="go.mod">
+    <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.26+" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" />
+  </a>
 </p>
 
-# goose
+<p align="center">
+  <strong>Compiler-accurate dead code, architecture, health, duplication, and performance analysis for Go — built for engineers, CI gates, and AI agents.</strong>
+</p>
 
-Codebase intelligence for Go. `goose` analyzes a Go module — its package
-graph, symbols, complexity, duplication, and architecture — and reports dead
-code, hot spots, boundary violations, and a health score, with the same
-machine-readable contracts a CI gate or an agent needs.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#for-ai-agents-mcp--skill">AI Agents &amp; MCP</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#workflows">Workflows</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#reference">Reference</a>
+</p>
 
-It is a Go analyzer, not a rewrite: it reads Go using `go/ast`, `go/types`,
-and `golang.org/x/tools/go/packages`, so findings understand the language
-(entry points are real `main` packages, interface satisfaction and
-reflection-based codecs keep symbols alive, and Go coverage profiles give
-exact CRAP numbers).
+---
+
+## Why `goose`?
+
+- **Four engines in one pass:** Runs **dead-code & Go perf**, **architecture**, **health & complexity**, and **code duplication** together when you run bare `goose`.
+- **Real Go semantics, low noise:** Uses `go/ast`, `go/types`, and `go/packages` — automatically recognizes `main` vs library modules, `go.work` workspaces, build tags (`--tags`), embedded-method fields, reflection codecs (`json`/`xml`/`yaml`/`gob`), and interface satisfaction across stdlib, third-party modules, and `_test.go` variants.
+- **Fast & memory-bounded on large repos:** Streams package type-checking in bounded concurrent waves using export-data dependencies (keeping AST + `TypesInfo` memory bounded to `O(4 packages)` instead of the entire repository) with a commit-aware snapshot cache.
+- **Built for automation & AI agents:** Stable line-free `finding_id`s, 14 output formats (JSON, SARIF, CodeClimate, GitHub/GitLab PR reviews), safe `goose fix` with test-compile verification and per-file rollback, and a native stdio MCP server (`goose mcp`).
+
+---
 
 ## Install
 
 ```sh
 go install github.com/death1ord/goose/cmd/goose@latest
-# or build locally from a clone:
+```
+
+Or build from a local clone:
+
+```sh
 go build -o goose ./cmd/goose
 ```
 
-## Quick start
+---
+
+## Quick Start
 
 ```sh
-goose                      # runs all 4 engines: dead-code + architecture + health + dupes
-goose dead-code            # unused files, symbols, fields, methods, deps, Go & perf checks
-goose dead-code --pprof cpu.prof --mem-profile mem.prof  # weight findings by pprof hot paths
-goose health --score       # complexity, hotspots, file scores, 0-100 score
-goose dupes                # duplicated code blocks (clone groups)
-goose architecture         # import cycles, boundary zones, policy packs
-goose audit --base main    # changed-file PR quality gate (verdict: pass/warn/fail)
-goose fix --dry-run        # preview removals; apply with --yes
-goose list                 # inventory files, entry points, boundaries
-goose mcp                  # start MCP server over stdio for AI agents
+goose                                  # Run all 4 engines (dead-code, architecture, health, dupes)
+goose dead-code                        # Dead symbols, deps, Go correctness/leak checks, 18 perf rules
+goose health --score                   # Cyclomatic/cognitive/CRAP complexity, hotspots, 0-100 score
+goose dupes                            # Token-level clone groups (stays within declaration bounds)
+goose architecture                     # Import cycles, boundary zones, declarative policy packs
+goose audit --base origin/main         # Changed-file PR gate with pass/warn/fail verdict
+goose fix --dry-run                    # Preview safe auto-removals (apply with --yes)
 ```
+
+---
+
+## For AI Agents (MCP & Skill)
+
+`goose` ships with a built-in JSON-RPC 2.0 **Model Context Protocol (MCP)** server over stdio and a companion agent skill at [`skills/goose/SKILL.md`](skills/goose/SKILL.md).
+
+### MCP Server Configuration
+
+Add to your agent's MCP config (Antigravity, Claude Code, Cursor, etc.):
+
+```json
+{
+  "mcpServers": {
+    "goose": {
+      "command": "goose",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### MCP Tools
+
+| Tool | Purpose | Key Arguments |
+| :--- | :--- | :--- |
+| `goose_check_all` | Run all 4 engines in one shared pass | `root`, `production`, `tags`, `pprof`, `changed_since`, `path`, `no_cache` |
+| `goose_dead_code` | Dead code, Go hazards, and 18 perf rules | `root`, `production`, `tags`, `pprof`, `include_entry_exports`, `changed_since` |
+| `goose_architecture` | Import cycles, zone boundaries, policy packs | `root`, `tags`, `cycles_only`, `boundaries_only`, `policy_only` |
+| `goose_health` | Complexity, CRAP, hotspots, coverage gaps, score | `root`, `production`, `tags`, `coverage_profile`, `coverage_gaps`, `pprof`, `top` |
+| `goose_dupes` | Token-level clone groups & clone families | `root`, `tags`, `mode`, `min_tokens`, `min_lines` |
+| `goose_audit` | Changed-file PR quality gate (`pass`/`warn`/`fail`) | `root`, `tags`, `base`, `brief` |
+| `goose_fix` | Preview (`dry_run: true`) or apply safe removals | `root`, `tags`, `dry_run`, `force` |
+| `goose_trace` | Explain why `path/file.go:Symbol` is live or dead | `target` (required), `root`, `tags` |
+| `goose_explain` | Rule explanation and remediation instructions | `topic` (omit to list all rules) |
+
+### Recommended Agent Loop & Machine Contract
+
+1. **Inspect:** Run `goose_check_all` (or `goose --format json`). Every finding carries a stable line-free `finding_id`, `effective_severity` (`error` | `warn`), `actions[]` (with `auto_fixable`), `summary`, and `next_steps`.
+2. **Verify before deleting:** Run `goose_trace` on any surprising `unused-*` finding (e.g. reflection or build-tag edges).
+3. **Auto-fix safely:** Run `goose_fix` with `dry_run: true`, then `dry_run: false`. `goose fix` compiles both packages and tests (`go build` + `go list -test -export`) and rolls back only failing files.
+4. **Fix remaining findings:** Use `goose_explain` for remediation guidance on Go correctness, performance, complexity, architecture, and duplication findings. See [`skills/goose/SKILL.md`](skills/goose/SKILL.md) for the complete remediation playbook.
+
+**Exit codes (CLI):**
+- `0` — No enforced gate failed. *(Machine formats like `--format json`/`sarif` exit `0` by default on `dead-code`/`architecture`/`dupes` so pipelines can parse output; add `--fail-on-issues` or `--ci` to fail with `1`.)*
+- `1` — Enforced gate failed (error-severity finding, threshold breach, or failed `audit` verdict).
+- `2` — Invalid flag, unreadable config, or unresolvable git base ref.
+
+---
 
 ## Commands
 
-| Command | What it reports |
-|---------|-----------------|
-| `dead-code`, `check` | Unused files, exports, unexported symbols, types, fields, methods, constants, variables, dependencies, unresolved imports, duplicate exports, stale suppressions, Go correctness/concurrency/leak checks, and 18 algorithmic & data-structure optimization rules. `--trace <file:Symbol>` explains one symbol's liveness. |
-| `health` | Function complexity (cyclomatic, cognitive, CRAP), large functions/files, file health scores, git-churn hotspots, ranked refactoring targets, and the project health score. `--coverage profile.out` switches CRAP from static-estimated to exact; without it, CRAP alone raises no finding. |
-| `dupes` | Token-level clone detection with stable fingerprints and clone families. Thresholds: `--min-tokens`, `--min-lines`, `--threshold <pct>`. |
-| `architecture` | Import cycles (`--cycles`), boundary zone violations from presets or configured zones (`--boundaries`), and rule-pack policy violations (`--policy`). No selector reports all three. |
-| `audit` | The changed-file gate: dead-code + complexity + duplication over files changed since a base, with introduced-vs-inherited attribution and a pass/warn/fail verdict. |
-| `review` | Advisory `audit --brief`: same report, gates unenforced, always exits 0. Pairs with `--format review-github`/`review-gitlab` envelopes for PR automation. |
-| `fix` | Auto-removes dead files, symbols, stale suppressions, and unused `go.mod` requires. Re-verifies that the module and its tests compile, and rolls back the edits that break them. |
-| `list` | Read-only inventory: files, entry points, architecture zones, suppression markers. |
-| `all` (`--all`) | Runs all four engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. |
-| `mcp` | Starts a JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio (`goose_check_all`, `goose_dead_code`, `goose_health`, `goose_dupes`, `goose_architecture`, `goose_audit`, `goose_fix`, `goose_trace`, `goose_explain`). See `skills/goose/SKILL.md` for agent remediation guidance. |
-| `explain`, `version`, `init` | Issue-type help, the version, and a starter config. |
+| Command | Alias | What it does |
+| :--- | :--- | :--- |
+| `goose` / `goose all` | `--all` | Runs `dead-code`, `architecture`, `health`, and `dupes` in a single shared snapshot. |
+| `goose dead-code` | `check` | Unused files, exports, unexported symbols, types, fields, methods, constants, vars, `go.mod` deps, unresolved imports, stale suppressions, Go correctness/leak checks, and 18 perf rules. Use `--trace <file:Symbol>` to explain liveness. |
+| `goose health` | — | Cyclomatic, cognitive, and CRAP complexity (`--coverage profile.out` for exact CRAP; estimated CRAP alone never raises a finding), large functions/files, churn hotspots, `--coverage-gaps`, refactoring targets, and 0–100 health score. |
+| `goose dupes` | — | Suffix-array clone detection kept inside top-level declaration bounds, subsumed-group pruning, and per-instance `locations` in JSON. Modes: `strict`, `mild`, `weak`, `semantic`. |
+| `goose architecture` | — | Non-test import cycles (`--cycles`), boundary zone violations (`--boundaries`), and declarative JSON rule-pack checks (`--policy`). |
+| `goose audit` | — | Changed-file quality gate (`--base <ref>`) combining dead code, complexity, and duplication with introduced-vs-inherited attribution and `pass`/`warn`/`fail` verdict. |
+| `goose review` | — | Advisory `audit --brief` (always exits `0`); pairs with `--format review-github` or `review-gitlab`. |
+| `goose fix` | — | Auto-removes dead files, symbols, stale suppressions, and unreplaced unused `go.mod` requires; verifies module + test compilation and bisects/rolls back only failing files. |
+| `goose list` | — | Read-only inventory of files, entry points, boundary zones, and suppression markers. |
+| `goose mcp` | — | Starts the stdio MCP server for AI coding agents. |
+| `goose explain` / `init` / `version` | — | Rule documentation, starter `.gooserc.json` generation, and version output. |
 
-## Output formats
+---
 
-Every analysis renders through one finding model:
+## Workflows
 
-```
-human  json  compact  markdown  sarif  codeclimate  gitlab-codequality
-github-annotations  github-summary  pr-comment-github  pr-comment-gitlab
-review-github  review-gitlab  badge
-```
+### Safe Auto-Fix (`goose fix`)
 
-`--format json` emits a typed envelope with per-category finding arrays
-(e.g. `unused-exports`, `unused-fields`, `context-leaks`, `boundary-violations`),
-stable line-free `finding_id`s (so they survive edits), `effective_severity`,
-per-finding `actions`, `gate_outcomes`, `summary`, and `next_steps`.
-Machine formats (`json`, `sarif`, `codeclimate`, `gitlab-codequality`, etc.)
-exit `0` by default on `dead-code`/`architecture`/`dupes` so pipelines can parse
-them without failing; pass `--fail-on-issues` or `--ci` to enforce exit `1`.
-
-## Scoping & grouping
-
-Analyze only the code that changed, or partition a report per team:
-
-```bash
-goose dead-code --changed-since origin/main      # diff base (alias --base, GOOSE_AUDIT_BASE)
-goose dead-code --diff-file pr.patch --format json
-cat pr.patch | goose dupes --diff-stdin
-goose audit --base main                          # changed-file quality gate
-goose dead-code docs/                            # positional path scope
-
-goose dead-code --group-by owner                 # CODEOWNERS (owner|directory|package|section)
-goose health --group-by directory --score        # per-bucket scores
-goose health --group-by owner --group '@team/*,!@team/b'  # keep selected groups
+```sh
+goose fix --dry-run        # Preview planned edits (no files modified)
+goose fix --yes            # Apply edits, compile packages + tests, roll back only failing files
+goose fix --yes --force    # Allow running with uncommitted git changes
 ```
 
-Machine formats (SARIF, CodeClimate) annotate each result with its group
-key; compact/markdown/badge stay flat and print a stderr note pointing at
-`--format json`. `--group-by owner` needs a CODEOWNERS file (root,
-`.github/`, `.gitlab/`, `docs/`, or the config `codeowners` path);
-`section` needs GitLab `[Section]` headers; `package` needs a `go.work`.
-`goose audit` and `goose dupes --top` refuse `--group-by`.
+### Profile-Guided Hot-Path Weighting (`--pprof`)
 
-## Baselines & the ratchet
-
-```bash
-goose dead-code --save-baseline goose-baseline.json   # accept today's findings
-goose dead-code --baseline goose-baseline.json        # report only what's new
-goose dead-code --baseline goose-baseline.json --fail-on-stale-baseline
-goose dead-code --baseline goose-baseline.json \
-    --fail-on-baseline-growth --baseline-base origin/main
-```
-
-`--fail-on-baseline-growth` compares the baseline file in the worktree
-against itself at a base ref (default: the audit base — upstream, remote
-default, then `GOOSE_AUDIT_BASE`), so a PR that adds a finding **and**
-re-saves the baseline in one commit still fails. A missing/unparsable base
-or a base that resolves to HEAD is exit 2; a brand-new baseline passes with
-a note. The stale gate stands down, with a note, on scope-narrowed runs
-(path/diff/base/workspace/production) — a partial run cannot judge a
-whole-project baseline. `dupes`, `architecture`, and `audit` support
-per-analysis baselines (`--dead-code-baseline`, `--health-baseline`,
-`--dupes-baseline`) through the same gates.
-
-## Health trends & snapshots
-
-```bash
-goose health --score --save-snapshot            # .goose/snapshots/<ts>.json
-goose health --score --trend                  # deltas vs the newest snapshot
-goose health --score --trend-from base.json   # deltas vs one file
-goose health --coverage-gaps                  # runtime code no test reaches
-```
-
-`--trend` emits `health_trend`: per-metric deltas (score only when both
-snapshots share a score formula) with improving/declining/stable
-directions. `--coverage-gaps` reports `untested-file`/`untested-export`
-findings for code outside the test dependency closure, plus file-coverage
-stats. Grouped runs store per-bucket vital signs; each `groups[]` entry
-then carries its own `trend`.
-
-## Algorithmic & Data-Structure Optimization Checks
-
-`goose dead-code` (and bare `goose`) runs 18 AST + `go/types` performance & data-structure rules (automatically skipping `_test.go` files):
-
-- **Default-on (`warn`)**: `linear-search-in-loop`, `slice-prepend-in-loop`, `slice-queue-shift`, `sort-in-loop`, `string-concat-in-loop`, `compile-in-loop`, `bad-sync-pool`, `lock-held-across-io`, `exponential-recursion`, `json-roundtrip-clone`, `rwmutex-never-rlocked`.
-- **Opt-in (`off` by default; enable in `.gooserc.json`)**: `sort-for-extremum`, `unpreallocated-collection`, `bytes-string-conv-in-loop`, `range-val-copy`, `reflect-equal-comparable`, `unbounded-goroutine-loop`, `map-bool-set`.
-
-## Profile-Guided Hot-Path Weighting (`--pprof`)
-
-Feed one or more Go pprof profiles (`--pprof`, `--cpu-profile`, `--mem-profile`, repeatable, or the `pprof` argument in MCP `goose_check_all` / `goose_dead_code`) to prioritize findings by measured runtime CPU or heap cost:
+Feed CPU or heap `.pb.gz` profiles directly (zero external dependencies) to annotate findings with `pprof_flat_pct`, `pprof_cum_pct`, and `hot_path: true`, automatically escalating `warn` findings on `>= 1%` cumulative hot paths to `error`:
 
 ```sh
 go test -cpuprofile=cpu.prof -memprofile=mem.prof -bench=. ./...
 goose --pprof cpu.prof --mem-profile mem.prof --format json
 ```
 
-`goose` parses `.pb.gz` profiles directly with zero external dependencies, annotates matching findings with `pprof_flat_pct`, `pprof_cum_pct`, and `hot_path: true`, and automatically escalates `warn` findings on >= 1% cumulative hot paths to `error`.
+### GitHub Actions CI Gate
 
-## Flags
+```yaml
+- name: Install goose
+  run: go install github.com/death1ord/goose/cmd/goose@latest
 
-Global: `--format` (+ `review-github`/`review-gitlab` envelope formats),
-`--pretty`, `--quiet`, `--ci`, `--fail-on-issues`, `--only`/`--skip`,
-`--pprof`/`--cpu-profile`/`--mem-profile`,
-`--baseline`/`--save-baseline`, `--fail-on-stale-baseline`,
-`--fail-on-baseline-growth`, `--baseline-base`, `--changed-since`,
-`--diff-file`/`--diff-stdin`, `--since` (churn window: `90d`, `6m`, `1y`,
-`2w`), `--group-by`/`--group`, `--lean` (+`--full-tables`) for the trimmed
-JSON profile, `--threads`, `--max-file-size`, `--min-score`,
-`--min-severity`, `--score`, `--trend`, `--save-snapshot`, `--coverage`,
-`--coverage-gaps`, `--explain`, `--output-file`, `--sarif-file`,
-`--tags` (comma-separated build tags; also the `buildTags` config key or
-`GOFLAGS=-tags=...`). Whatever the tags, `unused-dependencies` counts imports
-from every `.go` file except `//go:build ignore` ones, as `go mod tidy` does.
-
-## Exit codes
-
-| Code | Meaning |
-|------|---------|
-| 0 | No enforced gate failed. |
-| 1 | An enforced gate failed (an error-severity finding, a threshold, or a failed audit verdict) — not a tool error. |
-| 2 | Invalid input or a tool error (bad flag, unreadable config, unresolvable base ref). |
-
-`audit` additionally returns verdict `warn` as a signal with exit 0 (warn-tier
-findings only) so a job can surface them without going red.
-
-## Suppressing findings
-
-```go
-// goose-ignore-next-line unused-export -- rationale here
-func KeepEvenThoughUnused() {}
-
-// goose-ignore-file unused-file
-// goose-ignore-start unused-field ... goose-ignore-end
+- name: Run goose CI checks
+  run: |
+    goose dead-code --no-cache --fail-on-issues
+    goose architecture --fail-on-issues
+    # Or gate only files changed in the PR:
+    # goose audit --base origin/${{ github.base_ref }} --format github-summary
 ```
 
-Unused markers are themselves reported under `stale-suppressions`.
+### Baselines, Ratchets & Health Trends
+
+```sh
+# Baseline ratchet: accept existing findings, fail only on new ones or baseline growth
+goose dead-code --save-baseline goose-baseline.json
+goose dead-code --baseline goose-baseline.json --fail-on-issues
+goose dead-code --baseline goose-baseline.json --fail-on-baseline-growth --baseline-base origin/main
+
+# Health snapshots & trend deltas
+goose health --score --save-snapshot           # Writes .goose/snapshots/<ts>.json
+goose health --score --trend                   # Compares against newest snapshot
+goose health --coverage coverage.out --score   # Exact CRAP scores from go test -coverprofile
+```
+
+### Build Tags, Diff Scoping & Team Grouping
+
+```sh
+# Build tags (also supported via config "buildTags" or GOFLAGS=-tags=...)
+goose --tags integration,cgo
+
+# Scope to changed files or paths
+goose dead-code --changed-since origin/main
+goose dead-code --diff-file pr.patch --format json
+cat pr.patch | goose dupes --diff-stdin
+goose dead-code internal/api/
+
+# Partition reports by team or package
+goose dead-code --group-by owner                          # Uses CODEOWNERS
+goose health --group-by directory --score                 # Per-directory health scores
+goose health --group-by owner --group '@team/*,!@team/b'  # Filter groups
+```
+
+---
 
 ## Configuration
 
-Goose looks for `.gooserc.json`, `goose.json`, or `goose.toml` (the fallow
-spellings are still read). It supports `extends` chains, per-rule severities,
-path `overrides`, boundaries zones/`rulePacks`, and health thresholds:
+`goose` walks upward for `.gooserc.json`, `.gooserc.jsonc`, `goose.json`, `goose.toml`, or `.goose.toml` (generate a starter file with `goose init`). Configs support `extends` chains, per-rule severities (`error` | `warn` | `off`), path `overrides`, `buildTags`, `publicPackages`, `boundaries`, `rulePacks`, and `health` thresholds:
 
 ```jsonc
 {
-  "rules": { "duplicate-exports": "off", "unused-fields": "warn" },
-  "overrides": [{ "files": ["internal/generated/**"], "rules": { "*": "off" } }],
+  "buildTags": ["integration"],
+  "publicPackages": ["github.com/acme/repo/pkg/**"],
+  "rules": {
+    "unused-fields": "warn",
+    "duplicate-exports": "off",
+    "unpreallocated-collection": "warn"
+  },
+  "overrides": [
+    { "files": ["internal/generated/**"], "rules": { "*": "off" } }
+  ],
   "boundaries": {
     "preset": "layered",
     "rules": [{ "from": "domain", "allow": ["domain"] }]
   },
-  "rulePacks": ["policies/team.jsonc"],
-  "health": { "maxCyclomatic": 20, "coverage": "coverage.out" }
+  "rulePacks": ["policies/team.json"],
+  "health": {
+    "maxCyclomatic": 20,
+    "coverage": "coverage.out"
+  }
 }
 ```
 
-Rule packs are declarative JSON files: `banned-call` (callee patterns like
-`os.Exit` or `fmt.*`), `banned-import` (module specifiers, with optional
-`allowNames`), and `banned-export` (declared names), each optionally scoped to
-a boundary `zone`, with a per-rule `severity`. They are pure data; loading one
-never executes project code. A missing or invalid pack fails the run with exit
-2 (`banned-effect` needs a JS dependency catalogue and is rejected for Go).
+Declarative `rulePacks` JSON files support `banned-call` (e.g. `os.Exit`, `fmt.*`), `banned-import` (module specifiers with optional `allowNames`), and `banned-export`, optionally scoped to boundary `zones`. Packs are pure data and never execute project code.
 
-`goose init` writes a starter `.gooserc.json`.
+### Suppressing Findings
 
-## How the analysis works
+```go
+// goose-ignore-next-line unused-export -- invoked via plugin lookup
+func KeepEvenThoughUnused() {}
 
-1. **Load** — `go/packages` yields the type-checked snapshot and full syntax.
-2. **Facts** — every declared symbol becomes an entity; every identifier,
-   field read, method call, interface satisfaction, and reflected marshal
-   becomes a use. Reflection (`json`/`xml`/`fmt.Stringer`, …) and stdlib
-   interface implementations credit the symbols they keep alive, so they are
-   never falsely reported dead.
-3. **Graph** — package imports give reachability from entry points, dead
-   packages, and import cycles.
-4. **Analyses** — dead-code, health, dupes, architecture, audit read the
-   shared snapshot; suppression markers, baselines, and rule severities
-   filter the findings; one report model renders every format.
+// goose-ignore-file unused-file
+// goose-ignore-start unused-field
+// ...
+// goose-ignore-end
+```
+
+Stale or unmatched suppression comments are automatically flagged under `stale-suppressions` (and auto-cleaned by `goose fix`).
+
+---
+
+## Reference
+
+<details>
+<summary><strong>Rule Catalog</strong> (canonical rule names &amp; default severities)</summary>
+
+#### Dead Code &amp; Dependencies
+| Rule | Default | Description |
+| :--- | :---: | :--- |
+| `unused-files` | `error` | Files in packages unreachable from entry points (`main`, library API, tests outside `--production`). |
+| `unused-exports` / `unused-unexported` | `error` | Exported or unexported functions/symbols with no live uses. |
+| `unused-types` / `unused-fields` / `unused-methods` | `error` | Unused types, struct fields, or methods not implied by any loaded interface. |
+| `unused-constants` / `unused-variables` | `error` | Unused package-level constants or variables. |
+| `unused-dependencies` / `unlisted-dependencies` / `unresolved-imports` | `error` | Direct `go.mod` requires never imported (respecting build tags like `go mod tidy`), unlisted imports, or unresolvable imports. |
+| `unused-test-dependencies` | `warn` | `go.mod` requires used only by `_test.go` files (under `--production`). |
+| `stale-suppressions` | `warn` | `goose-ignore-*` comments that no longer match any finding. |
+| `duplicate-exports`, `private-type-leaks`, `deprecated-exports-in-use`, `write-only-fields`, `write-only-variables`, `can-be-unexported`, `unused-interface-methods`, `unused-parameters`, `unused-receivers`, `struct-padding` | `off` | Opt-in dead-code, API hygiene, and struct layout checks. |
+
+#### Go Correctness &amp; Concurrency Hazards
+| Rule | Default | Description |
+| :--- | :---: | :--- |
+| `nil-error-interface` | `warn` | Returning a typed `nil` pointer through an `error`/interface return. |
+| `context-leak` | `warn` | `context.WithCancel`/`WithTimeout`/`WithDeadline` cancel func never called or escaped. |
+| `unclosed-body` | `warn` | `*http.Response.Body` or `*sql.Rows` never closed or escaped (understands `Response.Write`, bare returns, and `httptest.ResponseRecorder`). |
+| `defer-in-loop` | `warn` | `defer` statement inside a `for`/`range` loop. |
+| `copylocks` | `warn` | Copying a value containing `sync.Mutex` / `sync.RWMutex` / `sync.WaitGroup`. |
+
+#### Algorithmic &amp; Data-Structure Optimization Rules (18 rules; `_test.go` skipped)
+| Rule | Default | Description |
+| :--- | :---: | :--- |
+| `linear-search-in-loop` | `warn` | `slices.Contains`/`Index` or linear scan inside a loop (`O(N*M)`). |
+| `slice-prepend-in-loop` | `warn` | `append([]T{x}, s...)` or `slices.Insert(s, 0, x)` inside a loop (`O(N^2)`). |
+| `slice-queue-shift` | `warn` | `q = q[1:]` queue shift causing `O(N^2)` work or backing-array retention. |
+| `sort-in-loop` | `warn` | Sorting an outer slice repeatedly inside a loop (`O(N^2 log N)`). |
+| `string-concat-in-loop` | `warn` | `s += ...` string concatenation inside a loop (`O(N^2)`). |
+| `compile-in-loop` | `warn` | `regexp.Compile` / `template.Parse*` inside a loop. |
+| `bad-sync-pool` | `warn` | Non-pointer `Put` boxing or uncapped buffer returned to `sync.Pool`. |
+| `lock-held-across-io` | `warn` | Blocking I/O or `time.Sleep` executed while holding a mutex. |
+| `exponential-recursion` | `warn` | 2+ unmemoized recursive self-calls in one expression. |
+| `json-roundtrip-clone` | `warn` | `json.Marshal` + `json.Unmarshal` deep clone between identical types. |
+| `rwmutex-never-rlocked` | `warn` | `sync.RWMutex` used exclusively with `Lock` and zero `RLock` calls. |
+| `sort-for-extremum`, `unpreallocated-collection`, `bytes-string-conv-in-loop`, `range-val-copy`, `reflect-equal-comparable`, `unbounded-goroutine-loop`, `map-bool-set` | `off` | Opt-in performance &amp; allocation rules (enable in `.gooserc.json`). |
+
+#### Architecture, Health, Duplication, Security &amp; Audit
+| Category | Rules &amp; Defaults |
+| :--- | :--- |
+| **Architecture** | `circular-dependencies` (`error`), `package-cycle` (`error`), `boundary-violation` (`error`), `policy-violation` (`warn`), `deep-import` (`off`). |
+| **Health** | `complexity-cyclomatic` (`warn`), `complexity-cognitive` (`warn`), `complexity-crap` (`warn`), `large-function` (`warn`), `large-file` (`warn`), `coverage-gaps` (`warn`), `complexity-file-lines` (`error`, triggers only when `maxFileLines` is set). |
+| **Duplication** | `duplicated-code` (`warn`), `diverged-clone-sibling` (`off`). |
+| **Audit PR Hygiene** | `weakened-tests` (`warn`), `added-suppression` (`warn`), `test-only-branch` (`warn`), `added-dependency` (`off`). |
+| **Opt-in Catalogs** | `feature-flags`, `stale-feature-flags`, `security-sink`, `secrets-in-code`, `require-suppression-reason` (all `off`). |
+
+Run `goose explain <rule>` for detailed examples and remediation steps for any rule.
+
+</details>
+
+<details>
+<summary><strong>Output Formats</strong> (14 built-in renderers)</summary>
+
+| Format | Use Case |
+| :--- | :--- |
+| `human` | Colorized terminal output (default). |
+| `json` | Typed machine-readable envelope (`finding_id`, `effective_severity`, `actions`, `summary`, `next_steps`). |
+| `compact` | One-line-per-finding terminal summary. |
+| `markdown` | Markdown report for PR bodies or docs. |
+| `sarif` | SARIF 2.1.0 for GitHub Code Scanning (`--sarif-file`). |
+| `codeclimate` / `gitlab-codequality` | CodeClimate &amp; GitLab Code Quality reports. |
+| `github-annotations` / `github-summary` | GitHub Actions inline annotations and `$GITHUB_STEP_SUMMARY`. |
+| `pr-comment-github` / `pr-comment-gitlab` | Formatted PR comment payloads. |
+| `review-github` / `review-gitlab` | Structured review envelopes for `goose review` / `audit`. |
+| `badge` | Shields.io-compatible JSON badge endpoint. |
+
+</details>
+
+<details>
+<summary><strong>CLI Flags Reference</strong></summary>
+
+| Group | Flags |
+| :--- | :--- |
+| **Scope &amp; Loading** | `-r, --root`, `-c, --config`, `--tags`, `--production`, `--include-entry-exports`, `--max-file-size`, `--threads`, `--no-cache` |
+| **Diff &amp; Grouping** | `--changed-since` (`--base`), `--diff-file`, `--diff-stdin`, `--group-by <owner\|directory\|package\|section>`, `--group <glob>` |
+| **Output &amp; Gating** | `-f, --format`, `--pretty`, `--quiet`, `--lean`, `--full-tables`, `--output-file`, `--sarif-file`, `--ci`, `--fail-on-issues`, `--min-severity`, `--min-score`, `--only`, `--skip` |
+| **Baselines** | `--baseline`, `--save-baseline`, `--fail-on-stale-baseline`, `--fail-on-baseline-growth`, `--baseline-base`, `--dead-code-baseline`, `--health-baseline`, `--dupes-baseline` |
+| **Health &amp; Profiling** | `--score`, `--coverage`, `--coverage-gaps`, `--since <90d\|6m\|1y\|2w>`, `--save-snapshot`, `--trend`, `--trend-from`, `--pprof`, `--cpu-profile`, `--mem-profile`, `--top` |
+| **Dupes &amp; Architecture** | `--mode <strict\|mild\|weak\|semantic>`, `--min-tokens`, `--min-lines`, `--threshold`, `--skip-local`, `--cycles`, `--boundaries`, `--policy` |
+
+</details>
+
+<details>
+<summary><strong>How <code>goose</code> Works (Architecture &amp; Memory Model)</strong></summary>
+
+1. **Metadata Load (`loader.LoadMeta`)** — Runs `go list` for package graphs, file lists, build tags, and compiled dependency export files (`.a`) without loading dependency source ASTs.
+2. **Bounded-Wave Streaming (`facts.BuildStreaming`)** — Orders project packages into topological dependency waves and checks at most 4 packages concurrently per wave (`go/parser` + `go/types` with shared export-data dependency scopes), extracting entities, uses, reflection codecs, interface implementations, Go hazard checks, and 18 perf rules—then immediately releasing each package's AST and `TypesInfo`.
+3. **Commit-Aware Caching** — Snapshots compact `facts.Project` data keyed by git HEAD/dirty state, file hashes, toolchain env, and normalized build tags so warm runs finish in milliseconds.
+4. **Graph &amp; Analyses** — Builds non-test and full package import graphs for reachability, library-module roots, and cycle detection, then executes `dead-code`, `architecture`, `health`, and `dupes` (using an `int32` suffix-array token stream bounded at top-level declarations) through one unified report model.
+
+</details>
+
+---
 
 ## Development
 
 ```sh
-go build ./...        # compile
-go test ./...         # unit + integration tests
-go vet ./...          # static checks
-gofmt -l cmd internal # formatting must be clean
+go build ./...                   # Compile
+go test -race -count=1 ./...     # Full race-enabled test suite
+go vet ./...                     # Static checks
+gofmt -l cmd internal            # Verify formatting
 ```
+
+## License
+
+[MIT](LICENSE)
