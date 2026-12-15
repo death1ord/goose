@@ -708,23 +708,42 @@ func (a *Analysis) loadTidyImports() map[string]bool {
 	return a.tidyImports
 }
 
-// buildIgnored reports whether a file is constrained by //go:build ignore,
-// the one tag go mod tidy never satisfies.
-// shortcut: only a bare ignore constraint counts; evaluate the whole
-// expression if forms like "ignore && linux" turn up.
+// buildIgnored reports whether a file's build constraints require the "ignore"
+// tag, which go mod tidy never satisfies.
 func buildIgnored(f *ast.File) bool {
+	sawPlusBuildIgnored := false
 	for _, cg := range f.Comments {
 		if cg.Pos() > f.Package {
 			break
 		}
 		for _, c := range cg.List {
-			if x, err := constraint.Parse(c.Text); err == nil {
-				tag, ok := x.(*constraint.TagExpr)
-				return ok && tag.Tag == "ignore"
+			if constraint.IsGoBuild(c.Text) {
+				x, err := constraint.Parse(c.Text)
+				return err == nil && exprRequiresIgnore(x)
+			}
+			if constraint.IsPlusBuild(c.Text) {
+				if x, err := constraint.Parse(c.Text); err == nil && exprRequiresIgnore(x) {
+					sawPlusBuildIgnored = true
+				}
 			}
 		}
 	}
-	return false
+	return sawPlusBuildIgnored
+}
+
+func exprRequiresIgnore(x constraint.Expr) bool {
+	switch e := x.(type) {
+	case *constraint.TagExpr:
+		return e.Tag == "ignore"
+	case *constraint.AndExpr:
+		return exprRequiresIgnore(e.X) || exprRequiresIgnore(e.Y)
+	case *constraint.OrExpr:
+		return exprRequiresIgnore(e.X) && exprRequiresIgnore(e.Y)
+	case *constraint.NotExpr:
+		return false
+	default:
+		return false
+	}
 }
 
 func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string, mods []facts.ModuleInfo) {

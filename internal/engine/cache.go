@@ -330,12 +330,27 @@ func collectGitDirs(absDir string, mod loader.Module, extraRoots []string) []str
 	return append(gitDirs, extraRoots...)
 }
 
+func normalizeBuildTags(tags []string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	cp := append([]string(nil), tags...)
+	sort.Strings(cp)
+	out := cp[:0]
+	for _, t := range cp {
+		if len(out) == 0 || out[len(out)-1] != t {
+			out = append(out, t)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
 func hashCacheDigest(absDir string, tests bool, maxFileSizeMB float64, buildTags, gitFps, vendorMeta, files []string) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00%v\x00%s\x00",
 		cacheSchemaVersion, binarySelfFingerprint(), goBinaryFingerprint(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH,
-		absDir, tests, maxFileSizeMB, strings.Join(buildTags, ","))
+		absDir, tests, maxFileSizeMB, normalizeBuildTags(buildTags))
 	for _, k := range toolchainEnvKeys {
 		fmt.Fprintf(h, "%s=%s\x00", k, os.Getenv(k))
 	}
