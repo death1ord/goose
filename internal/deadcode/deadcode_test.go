@@ -110,6 +110,74 @@ func kindsBySymbol(doc *report.Doc) map[string]string {
 	return out
 }
 
+func TestConsumersNameThePublicAPI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "svc")
+	files := map[string]string{
+		"svc/go.mod":  "module example.com/svc\n\ngo 1.24\n",
+		"svc/main.go": "package main\n\nimport \"example.com/svc/store\"\n\nfunc main() { store.Open() }\n",
+		"svc/store/store.go": `package store
+
+type DB struct{ Name string }
+
+func Open() *DB { return &DB{Name: helper()} }
+
+func helper() string { return "db" }
+
+// Close is called only by the consumer.
+func (d *DB) Close() error { return nil }
+
+// Legacy has no callers anywhere.
+func Legacy() {}
+`,
+		// Another checkout of the same module is not a consumer.
+		"copy/go.mod":  "module example.com/svc\n\ngo 1.24\n",
+		"copy/use.go":  "package main\n\nimport \"example.com/svc/store\"\n\nfunc main() { store.Legacy() }\n",
+		"other/go.mod": "module example.com/other\n\ngo 1.24\n",
+		"other/use.go": "package main\n\nimport \"example.com/svc/store\"\n\nfunc main() { _ = store.Open().Close() }\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(parent, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	run := func(cfg *config.Config) (unused, notes []string) {
+		ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proj := facts.Build(ld)
+		res := Run(&Analysis{Proj: proj, Graph: graph.Build(proj), Cfg: cfg})
+		for _, f := range res.Findings {
+			if !f.Hidden && strings.HasPrefix(f.Kind, "unused-") {
+				sym, _ := f.Extra["symbol"].(string)
+				unused = append(unused, f.Kind+":"+sym)
+			}
+		}
+		for _, d := range res.Diags {
+			notes = append(notes, d.Kind+": "+d.Message)
+		}
+		return unused, notes
+	}
+	cfg := config.Defaults()
+	cfg.Root = dir
+	cfg.Polyrepo = true
+	unused, notes := run(cfg)
+	if len(unused) != 0 {
+		t.Fatalf("--polyrepo alone keeps the whole store package, got %v", unused)
+	}
+	if len(notes) != 1 || !strings.HasPrefix(notes[0], "library-module: --polyrepo treats every non-internal package") {
+		t.Errorf("the note should say what --polyrepo did, not that main is missing: %v", notes)
+	}
+	cfg.Consumers = []string{"../*"}
+	if unused, _ := run(cfg); len(unused) != 1 || unused[0] != "unused-export:Legacy" {
+		t.Errorf("with consumers, only Legacy should be unused, got %v", unused)
+	}
+}
+
 func TestEndToEndDeadCodeFixture(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")
