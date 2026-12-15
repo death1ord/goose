@@ -34,6 +34,8 @@ type Module struct {
 	// Requires lists every direct (non-indirect) required module path, used
 	// by dependency analysis.
 	Requires []string
+	// IndirectRequires lists the module paths required with // indirect.
+	IndirectRequires []string
 	// Replaces lists the module paths a replace directive redirects.
 	Replaces []string
 	// Tools lists Go 1.24+ `tool` directive package paths declared in go.mod.
@@ -168,6 +170,7 @@ func parseGoModFile(dir, candidate string, data []byte) (Module, error) {
 	seen := map[string]bool{}
 	for _, req := range f.Require {
 		if req.Indirect {
+			m.IndirectRequires = append(m.IndirectRequires, req.Mod.Path)
 			continue
 		}
 		if !seen[req.Mod.Path] {
