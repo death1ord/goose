@@ -99,19 +99,33 @@ func (g *Graph) EntryPackages(cfg *config.Config) []string {
 }
 
 // ReachablePackages returns the transitive import closure from the roots.
-func (g *Graph) ReachablePackages(cfg *config.Config) map[string]bool {
+// With tests, every package that has a _test.go file is a root too: go test
+// runs it.
+func (g *Graph) ReachablePackages(cfg *config.Config, tests bool) map[string]bool {
 	reached := map[string]bool{}
 	var stack []string
-	for _, pkg := range g.EntryPackages(cfg) {
+	push := func(pkg string) {
 		if !reached[pkg] {
 			reached[pkg] = true
 			stack = append(stack, pkg)
 		}
 	}
+	for _, pkg := range g.EntryPackages(cfg) {
+		push(pkg)
+	}
+	edges := g.NonTestImports
+	if tests {
+		edges = g.Imports
+		for _, ff := range g.Pkg.Files {
+			if ff.InTest {
+				push(ff.PkgPath)
+			}
+		}
+	}
 	for len(stack) > 0 {
 		pkg := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		for _, dep := range g.Imports[pkg] {
+		for _, dep := range edges[pkg] {
 			if !reached[dep] {
 				reached[dep] = true
 				stack = append(stack, dep)

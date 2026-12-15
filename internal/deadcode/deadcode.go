@@ -82,7 +82,7 @@ func Run(a *Analysis) *Result {
 			s.Used = false
 		}
 	}
-	reached := a.Graph.ReachablePackages(a.Cfg)
+	reached := a.Graph.ReachablePackages(a.Cfg, !a.Opts.Production)
 	entries := map[string]bool{}
 	for _, p := range a.Graph.EntryPackages(a.Cfg) {
 		entries[p] = true

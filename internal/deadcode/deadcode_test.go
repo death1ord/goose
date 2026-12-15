@@ -384,6 +384,74 @@ func Helper() {}
 	}
 }
 
+func TestPackageUsedOnlyByOwnTests(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module fixture\n\ngo 1.24\n",
+		"main.go": `package main
+
+func main() {}
+`,
+		"e2e/fixture.go": `package e2e
+
+func newFixture() map[string]int { return map[string]int{"a": 1} }
+`,
+		"e2e/e2e_test.go": `package e2e
+
+import (
+	"testing"
+
+	"fixture/seed"
+)
+
+func TestFixture(t *testing.T) {
+	if newFixture()["a"] != seed.One() {
+		t.Fatal("bad fixture")
+	}
+}
+`,
+		"seed/seed.go": `package seed
+
+func One() int { return 1 }
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+
+	cfg := config.Defaults()
+	cfg.Root = dir
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := facts.Build(ld)
+	g := graph.Build(proj)
+	unusedFiles := func(production bool) map[string]bool {
+		out := map[string]bool{}
+		for _, f := range Run(&Analysis{Proj: proj, Graph: g, Cfg: cfg, Opts: Options{Production: production}}).Findings {
+			if f.Kind == "unused-file" {
+				out[f.Path] = true
+			}
+		}
+		return out
+	}
+
+	// go test runs e2e, so its tests keep e2e and what they import alive.
+	if got := unusedFiles(false); got["e2e/fixture.go"] || got["seed/seed.go"] {
+		t.Errorf("packages used by e2e's own tests reported as unused files: %v", got)
+	}
+	// Production mode drops tests: both packages are unreachable.
+	if got := unusedFiles(true); !got["e2e/fixture.go"] || !got["seed/seed.go"] {
+		t.Errorf("production mode must report e2e and seed as unused files, got %v", got)
+	}
+}
+
 func TestTransitiveCallGraphDeadCycles(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")
