@@ -111,22 +111,27 @@ func TestReachableFromEntry(t *testing.T) {
 
 func TestReachableFromTestedPackages(t *testing.T) {
 	p := project(map[string][]string{
-		"main":     {},
-		"e2e":      {},
-		"fixtures": {},
+		"main":       {},
+		"e2e":        {},
+		"fixtures":   {},
+		"mainhelper": {},
 	})
 	p.EntryPkgs["main"] = true
+	p.Files["/abs/main/x_test.go"] = &facts.FileFacts{
+		Path: "/abs/main/x_test.go", Rel: "main/x_test.go", PkgPath: "main", InTest: true,
+		Imports: []facts.ImportInfo{{Path: "mainhelper"}},
+	}
 	p.Files["/abs/e2e/x_test.go"] = &facts.FileFacts{
 		Path: "/abs/e2e/x_test.go", Rel: "e2e/x_test.go", PkgPath: "e2e", InTest: true,
 		Imports: []facts.ImportInfo{{Path: "fixtures"}},
 	}
 	cfg := config.Defaults()
 	g := Build(p)
-	if got := g.ReachablePackages(cfg, false); got["e2e"] || got["fixtures"] {
-		t.Errorf("without tests, e2e and fixtures must stay unreachable: %v", got)
+	if got := g.ReachablePackages(cfg, false); got["e2e"] || got["fixtures"] || got["mainhelper"] {
+		t.Errorf("without tests, test-only roots and edges must stay unreachable: %v", got)
 	}
-	if got := g.ReachablePackages(cfg, true); !got["e2e"] || !got["fixtures"] {
-		t.Errorf("with tests, a package with _test.go files is a root: %v", got)
+	if got := g.ReachablePackages(cfg, true); !got["e2e"] || !got["fixtures"] || !got["mainhelper"] {
+		t.Errorf("with tests, tested packages and test imports must be reachable: %v", got)
 	}
 }
 

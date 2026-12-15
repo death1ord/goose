@@ -113,7 +113,9 @@ func (g *Graph) ReachablePackages(cfg *config.Config, tests bool) map[string]boo
 	for _, pkg := range g.EntryPackages(cfg) {
 		push(pkg)
 	}
+	edges := g.NonTestImports
 	if tests {
+		edges = g.Imports
 		for _, ff := range g.Pkg.Files {
 			if ff.InTest {
 				push(ff.PkgPath)
@@ -123,7 +125,7 @@ func (g *Graph) ReachablePackages(cfg *config.Config, tests bool) map[string]boo
 	for len(stack) > 0 {
 		pkg := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		for _, dep := range g.Imports[pkg] {
+		for _, dep := range edges[pkg] {
 			if !reached[dep] {
 				reached[dep] = true
 				stack = append(stack, dep)
