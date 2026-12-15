@@ -808,7 +808,7 @@ func requestedRuleOffNotes(f *Flags, sel architecture.Options, cfg *config.Confi
 
 // runFix implements goose fix: it plans the removal of every auto-fixable
 // finding, previews the plan with --dry-run, and applies it with --yes,
-// rolling everything back when the module stops building.
+// rolling back the edits that stop the module or its tests from building.
 func runFix(ctx context.Context, f *Flags) int {
 	dryRun := f.BoolExtra["--dry-run"]
 	yes := f.BoolExtra["--yes"] || f.BoolExtra["--force"]
@@ -875,10 +875,17 @@ func runFix(ctx context.Context, f *Flags) int {
 	res := plan.Apply(cfg.Root)
 	writeOutput(f, fixJSON(&res.Plan, false, res))
 	if !f.Quiet && f.Format != "json" {
-		if res.BuildOK {
-			fmt.Fprintf(os.Stderr, "Removed %d items. The build passes.\n", res.AutoFixes)
-		} else {
+		switch {
+		case !res.BuildOK:
 			fmt.Fprintf(os.Stderr, "goose: fix rolled back; the build failed after the edits:\n%s\n", res.BuildErr)
+		case len(res.Reverted) > 0:
+			fmt.Fprintln(os.Stderr, "goose: rolled back the edits to these files; the build failed with them:")
+			for _, file := range res.Reverted {
+				fmt.Fprintf(os.Stderr, "  %s\n", relOf(&res.Plan, file))
+			}
+			fmt.Fprintf(os.Stderr, "First errors:\n%s\nKept the other edits. The build passes.\n", res.BuildErr)
+		default:
+			fmt.Fprintf(os.Stderr, "Removed %d items. The build passes.\n", res.AutoFixes)
 		}
 	}
 	if !res.BuildOK {
@@ -924,8 +931,15 @@ func fixJSON(plan *goosefix.Plan, dry bool, res *goosefix.Result) string {
 		root["applied"] = res.Applied
 		root["build_ok"] = res.BuildOK
 		root["rolled_back"] = res.RolledBack
-		if res.BuildErr != "" && !res.BuildOK {
+		if res.BuildErr != "" {
 			root["build_error"] = res.BuildErr
+		}
+		if len(res.Reverted) > 0 {
+			reverted := make([]string, 0, len(res.Reverted))
+			for _, file := range res.Reverted {
+				reverted = append(reverted, relOf(plan, file))
+			}
+			root["rolled_back_files"] = reverted
 		}
 	}
 	s, err := report.JSONString(root)
