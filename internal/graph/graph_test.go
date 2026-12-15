@@ -69,6 +69,27 @@ func TestNoCyclesInDAG(t *testing.T) {
 	}
 }
 
+func TestCyclesIgnoreTestOnlyEdges(t *testing.T) {
+	p := project(map[string][]string{"a": {}, "b": {}})
+	// a's tests import b and b's tests import a: each test binary sees one
+	// edge only, so go accepts it.
+	for pkg, imp := range map[string]string{"a": "b", "b": "a"} {
+		key := "/abs/" + pkg + "/x_test.go"
+		p.Files[key] = &facts.FileFacts{
+			Path: key, Rel: pkg + "/x_test.go", PkgPath: pkg, InTest: true,
+			Imports: []facts.ImportInfo{{Path: imp}},
+		}
+	}
+	g := Build(p)
+	if cycles := g.Cycles(); len(cycles) != 0 {
+		t.Errorf("test-only edges must not form a cycle, got %v", cycles)
+	}
+	// Imports keeps test edges: reachability follows them.
+	if imps := g.Imports["a"]; len(imps) != 1 || imps[0] != "b" {
+		t.Errorf("Imports[a] = %v, want [b] from a's test", imps)
+	}
+}
+
 func TestReachableFromEntry(t *testing.T) {
 	p := project(map[string][]string{
 		"main":  {"api"},
