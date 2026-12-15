@@ -755,6 +755,7 @@ func (b *builder) resolve() {
 	b.creditInterfaces()
 	b.creditStdlibInterfaces()
 	b.creditReflection()
+	b.creditEmbeddedFields()
 	b.markEntryPackages()
 }
 
@@ -1223,6 +1224,51 @@ func (b *builder) creditReflection() {
 				}
 				if hasTag {
 					b.creditFieldsOf(obj.Type(), obj.Pkg().Path())
+				}
+			}
+		}
+	}
+}
+
+// creditEmbeddedFields keeps an embedded field of a live struct when the
+// field promotes a method into the struct's method set. That is how a struct
+// satisfies an interface without naming the field: a gRPC server embeds its
+// Unimplemented*Server, a test double embeds the interface it fakes. Removing
+// the field breaks the build, so it is not dead the way an unread field is.
+func (b *builder) creditEmbeddedFields() {
+	seen := map[Key]bool{}
+	for _, pkg := range b.ld.Pkgs {
+		if pkg.Types == nil || !b.ld.IsProjectPkg(pkg) {
+			continue
+		}
+		scope := pkg.Types.Scope()
+		for _, name := range scope.Names() {
+			obj, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || obj.Pkg() != pkg.Types {
+				continue
+			}
+			st, ok := obj.Type().Underlying().(*types.Struct)
+			if !ok {
+				continue
+			}
+			typeKey := MakeKey(KindType, obj.Pkg().Path(), "", obj.Name())
+			if seen[typeKey] || b.proj.Entity(typeKey) == nil {
+				continue
+			}
+			seen[typeKey] = true
+			if len(b.proj.LiveUses(typeKey)) == 0 {
+				continue
+			}
+			mset := types.NewMethodSet(types.NewPointer(obj.Type()))
+			for i := 0; i < mset.Len(); i++ {
+				idx := mset.At(i).Index()
+				if len(idx) < 2 {
+					continue // declared on the struct itself
+				}
+				fKey := MakeKey(KindField, obj.Pkg().Path(), obj.Name(), st.Field(idx[0]).Name())
+				if b.proj.Entity(fKey) != nil {
+					// Contained by the struct, so the field is only as live as it.
+					b.recordUse(UseSite{Key: fKey, Kind: "embed", SelfPackage: true, ContainingKey: typeKey})
 				}
 			}
 		}

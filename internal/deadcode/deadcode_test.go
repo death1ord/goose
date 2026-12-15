@@ -1418,3 +1418,115 @@ func TestLibraryModuleKeepsPublicAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedFieldsPromotingMethods(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":     "module testmod\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => ./ext\n",
+		"ext/go.mod": "module example.com/ext\n\ngo 1.24\n",
+		"ext/ext.go": `package ext
+
+type Store interface {
+	Get(id string) (string, error)
+	Put(id, v string) error
+}
+
+func Load(s Store, id string) (string, error) { return s.Get(id) }
+
+type GreeterServer interface {
+	Greet(name string) string
+	mustEmbedUnimplementedGreeterServer()
+}
+
+type UnimplementedGreeterServer struct{}
+
+func (UnimplementedGreeterServer) Greet(string) string                  { return "unimplemented" }
+func (UnimplementedGreeterServer) mustEmbedUnimplementedGreeterServer() {}
+
+func Register(s GreeterServer) string { return s.Greet("world") }
+`,
+		"server/server.go": `package server
+
+import "example.com/ext"
+
+type Greeter struct {
+	ext.UnimplementedGreeterServer
+}
+
+func (Greeter) Greet(name string) string { return "hello " + name }
+
+func Run() string { return ext.Register(&Greeter{}) }
+
+type meta struct{ ID int }
+
+type Record struct {
+	meta
+	Name string
+}
+
+func Name(r Record) string { return r.Name }
+
+type ghost struct {
+	ext.UnimplementedGreeterServer
+}
+`,
+		"server/server_test.go": `package server
+
+import (
+	"testing"
+
+	"example.com/ext"
+)
+
+type fakeStore struct {
+	ext.Store
+	data map[string]string
+}
+
+func (f fakeStore) Get(id string) (string, error) { return f.data[id], nil }
+
+func TestLoad(t *testing.T) {
+	v, err := ext.Load(fakeStore{data: map[string]string{"a": "1"}}, "a")
+	if err != nil || v != "1" {
+		t.Fatalf("got %q, %v", v, err)
+	}
+}
+`,
+		"main.go": `package main
+
+import (
+	"fmt"
+
+	"testmod/server"
+)
+
+func main() { fmt.Println(server.Run(), server.Name(server.Record{})) }
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doc, _ := runAnalysis(t, dir)
+
+	var unusedFields []string
+	for _, f := range doc.Visible() {
+		if f.Kind == "unused-field" {
+			unusedFields = append(unusedFields, f.Path+":"+f.Extra["struct"].(string)+"."+f.Extra["field"].(string))
+		}
+	}
+	// Greeter and fakeStore get methods from their embedded fields. Record.meta
+	// promotes no method, and ghost is itself dead, so both stay reported.
+	want := "server/server.go:meta.ID server/server.go:Record.meta server/server.go:ghost.UnimplementedGreeterServer"
+	if got := strings.Join(unusedFields, " "); got != want {
+		t.Errorf("unused-field = %q, want %q", got, want)
+	}
+}
