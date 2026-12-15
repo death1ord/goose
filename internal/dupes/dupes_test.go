@@ -1,6 +1,8 @@
 package dupes
 
 import (
+	"encoding/json"
+	"fmt"
 	"math/rand"
 	"sort"
 	"strings"
@@ -343,5 +345,160 @@ func TestSuffixArrayMatchesNaive(t *testing.T) {
 				t.Fatalf("case %d (n=%d): mismatch at %d: got=%v want=%v", ci, len(s), i, got, want)
 			}
 		}
+	}
+}
+
+// orderValidators is the issue #14 repro: validateA and validateB are
+// identical, validateC shares their first four checks. The functions span
+// lines 12-29, 31-48, 50-64 and 66-69.
+const orderValidators = `package main
+
+import "fmt"
+
+type order struct {
+	id     string
+	items  []string
+	total  float64
+	status string
+}
+
+func validateA(o order) error {
+	if o.id == "" {
+		return fmt.Errorf("missing id")
+	}
+	if len(o.items) == 0 {
+		return fmt.Errorf("order %s has no items", o.id)
+	}
+	if o.total <= 0 {
+		return fmt.Errorf("order %s has invalid total %f", o.id, o.total)
+	}
+	if o.status != "open" && o.status != "paid" {
+		return fmt.Errorf("order %s has bad status %q", o.id, o.status)
+	}
+	fmt.Println("validated", o.id, len(o.items), o.total)
+	fmt.Println("status", o.status, "items", o.items)
+	fmt.Println("done validating", o.id)
+	return nil
+}
+
+func validateB(o order) error {
+	if o.id == "" {
+		return fmt.Errorf("missing id")
+	}
+	if len(o.items) == 0 {
+		return fmt.Errorf("order %s has no items", o.id)
+	}
+	if o.total <= 0 {
+		return fmt.Errorf("order %s has invalid total %f", o.id, o.total)
+	}
+	if o.status != "open" && o.status != "paid" {
+		return fmt.Errorf("order %s has bad status %q", o.id, o.status)
+	}
+	fmt.Println("validated", o.id, len(o.items), o.total)
+	fmt.Println("status", o.status, "items", o.items)
+	fmt.Println("done validating", o.id)
+	return nil
+}
+
+func validateC(o order) error {
+	if o.id == "" {
+		return fmt.Errorf("missing id")
+	}
+	if len(o.items) == 0 {
+		return fmt.Errorf("order %s has no items", o.id)
+	}
+	if o.total <= 0 {
+		return fmt.Errorf("order %s has invalid total %f", o.id, o.total)
+	}
+	if o.status != "open" && o.status != "paid" {
+		return fmt.Errorf("order %s has bad status %q", o.id, o.status)
+	}
+	return nil
+}
+
+func main() {
+	o := order{id: "1", items: []string{"x"}, total: 1, status: "open"}
+	fmt.Println(validateA(o), validateB(o), validateC(o))
+}
+`
+
+func cloneRanges(groups []Group) []string {
+	var out []string
+	for _, g := range groups {
+		var r []string
+		for _, in := range g.Instances {
+			r = append(r, fmt.Sprintf("%s:%d-%d", in.Path, in.StartLine, in.EndLine))
+		}
+		out = append(out, strings.Join(r, " "))
+	}
+	return out
+}
+
+func TestClonesStayInsideDeclarations(t *testing.T) {
+	res := Detect(proj(map[string]string{"main.go": orderValidators}), DefaultOptions())
+	funcs := [][2]int{{12, 29}, {31, 48}, {50, 64}, {66, 69}}
+	for _, g := range res.Groups {
+		for _, in := range g.Instances {
+			inside := false
+			for _, f := range funcs {
+				inside = inside || (f[0] <= in.StartLine && in.EndLine <= f[1])
+			}
+			if !inside {
+				t.Errorf("instance %d-%d crosses a declaration boundary", in.StartLine, in.EndLine)
+			}
+		}
+	}
+	got := strings.Join(cloneRanges(res.Groups), " | ")
+	want := "main.go:12-24 main.go:31-43 main.go:50-62 | main.go:25-29 main.go:44-48"
+	if got != want {
+		t.Errorf("groups:\n got  %s\n want %s", got, want)
+	}
+}
+
+func TestSubsumedGroupsDropped(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("package p\n\nfunc walk(c *cyc, expr ast.Expr) {\n\tswitch x := expr.(type) {\n")
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&b, "\tcase *ast.T%d:\n\t\tc.walk(x.X)\n", i)
+	}
+	b.WriteString("\tcase *ast.IndexExpr:\n\t\tc.walk(x.X)\n\t\tc.walk(x.Index)\n")
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&b, "\tcase *ast.U%d:\n\t\tc.walk(x.X)\n", i)
+	}
+	b.WriteString("\t}\n}\n")
+	res := Detect(proj(map[string]string{"a.go": b.String()}), DefaultOptions())
+	if len(res.Groups) == 0 {
+		t.Fatal("expected clone groups in the repeated cases")
+	}
+	for gi, g := range res.Groups {
+		for hi, h := range res.Groups {
+			if h.Tokens <= g.Tokens || len(h.Instances) != len(g.Instances) {
+				continue
+			}
+			inside := true
+			for i, in := range g.Instances {
+				out := h.Instances[i]
+				inside = inside && out.Path == in.Path && out.StartLine <= in.StartLine && in.EndLine <= out.EndLine
+			}
+			if inside {
+				t.Errorf("group %s lies inside group %s", cloneRanges(res.Groups)[gi], cloneRanges(res.Groups)[hi])
+			}
+		}
+	}
+}
+
+func TestCombinedReportListsEveryInstance(t *testing.T) {
+	res := Detect(proj(map[string]string{"main.go": orderValidators}), DefaultOptions())
+	doc := res.Doc(0, false, false, 0)
+	if len(doc.Findings) == 0 {
+		t.Fatal("expected clone-group findings")
+	}
+	got, err := json.Marshal(doc.Findings[0].Extra["locations"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"end_line":24,"file":"main.go","start_line":12},{"end_line":43,"file":"main.go","start_line":31},{"end_line":62,"file":"main.go","start_line":50}]`
+	if string(got) != want {
+		t.Errorf("locations:\n got  %s\n want %s", got, want)
 	}
 }

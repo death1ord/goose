@@ -255,8 +255,19 @@ func tokenizeFile(fi int, ff *facts.FileFacts, opts Options) []tok {
 		raws = append(raws, raw{pos, kind, lit})
 	}
 	var out []tok
+	// A sentinel between top-level declarations keeps a clone inside one
+	// declaration: a semicolon outside every bracket ends a declaration.
+	depth, boundary := 0, false
 	for i, r := range raws {
 		line := fset.Position(r.pos).Line
+		switch r.kind {
+		case token.LPAREN, token.LBRACK, token.LBRACE:
+			depth++
+		case token.RPAREN, token.RBRACK, token.RBRACE:
+			if depth > 0 {
+				depth--
+			}
+		}
 		if r.kind == token.COMMENT || r.kind == token.ILLEGAL {
 			continue
 		}
@@ -273,6 +284,10 @@ func tokenizeFile(fi int, ff *facts.FileFacts, opts Options) []tok {
 		} else {
 			end = fset.Position(eof).Offset
 		}
+		if boundary {
+			out = append(out, tok{})
+		}
+		boundary = r.kind == token.SEMICOLON && depth == 0
 		out = append(out, tok{
 			norm: norm, file: fi, line: line,
 			col:       fset.Position(r.pos).Column - 1,
@@ -450,7 +465,41 @@ func detectGroups(idx *index, opts Options) []Group {
 			Fingerprint: fp, Tokens: cd.length, Lines: lines, Instances: instances,
 		})
 	}
-	return groups
+	return dropSubsumed(groups)
+}
+
+// dropSubsumed removes a group when each of its instances lies inside the
+// matching instance of a larger group with the same members.
+func dropSubsumed(groups []Group) []Group {
+	var kept []Group
+	for _, g := range groups {
+		subsumed := false
+		for _, h := range groups {
+			if subsumes(h, g) {
+				subsumed = true
+				break
+			}
+		}
+		if !subsumed {
+			kept = append(kept, g)
+		}
+	}
+	return kept
+}
+
+// subsumes compares instances by index: both lists are sorted by path and
+// start line, and a group's instances never overlap.
+func subsumes(h, g Group) bool {
+	if h.Tokens <= g.Tokens || len(h.Instances) != len(g.Instances) {
+		return false
+	}
+	for i, in := range g.Instances {
+		out := h.Instances[i]
+		if out.Path != in.Path || out.StartLine > in.StartLine || in.EndLine > out.EndLine {
+			return false
+		}
+	}
+	return true
 }
 
 // trim shortens length until every suffix stops at a sentinel first.
@@ -892,8 +941,12 @@ func (r *Result) Doc(threshold float64, failOnIssues, fragments bool, elapsed in
 	// Shared-format findings.
 	for _, g := range r.Groups {
 		var files []string
+		locations := make([]any, 0, len(g.Instances))
 		seenF := map[string]bool{}
 		for _, in := range g.Instances {
+			locations = append(locations, map[string]any{
+				"file": in.Path, "start_line": in.StartLine, "end_line": in.EndLine,
+			})
 			if !seenF[in.Path] {
 				seenF[in.Path] = true
 				files = append(files, in.Path)
@@ -908,6 +961,7 @@ func (r *Result) Doc(threshold float64, failOnIssues, fragments bool, elapsed in
 			Extra: map[string]any{
 				"fingerprint": g.Fingerprint, "instances": len(g.Instances),
 				"lines": g.Lines, "tokens": g.Tokens, "files": files,
+				"locations": locations,
 			},
 		})
 	}
