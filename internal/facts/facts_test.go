@@ -248,6 +248,34 @@ func main() {
 	}
 }
 
+func TestBuildCreditsStdInterfaceOfIndirectDependency(t *testing.T) {
+	files := map[string]string{
+		"go.mod": "module testmod\n\ngo 1.24\n",
+		// fmt is only an indirect dependency, reached through flag.
+		"main.go": `package main
+
+import _ "flag"
+
+type T struct{}
+
+func (T) String() string { return "t" }
+
+func main() { println(T{} == T{}) }
+`,
+	}
+	dir := writeTestModule(t, files)
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatalf("loader.Load failed: %v", err)
+	}
+	proj := facts.Build(ld)
+
+	stringKey := facts.MakeKey(facts.KindMethod, "testmod", "T", "String")
+	if len(proj.Uses[stringKey]) == 0 {
+		t.Errorf("expected T.String to be credited via fmt.Stringer, got 0 uses")
+	}
+}
+
 func TestFactsAccessors(t *testing.T) {
 	files := map[string]string{
 		"go.mod": "module testmod\n\ngo 1.24\n",
