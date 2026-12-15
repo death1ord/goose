@@ -1016,6 +1016,13 @@ func (b *builder) creditLoadedInterfaces() {
 	byFirst, extMethodSigs := b.interfacesByFirstMethod()
 	errIface := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 	byFirst["Error"] = append(byFirst["Error"], errIface)
+	gormV1 := false
+	for _, pkg := range b.ld.Pkgs {
+		if b.ld.IsProjectPkg(pkg) && pkg.Imports[gormV1Path] != nil {
+			gormV1 = true
+			break
+		}
+	}
 	checkedLen := map[Key]int{}
 	credited := map[Key]bool{}
 	recordMethod := func(mKey Key) {
@@ -1089,7 +1096,8 @@ func (b *builder) creditLoadedInterfaces() {
 				mObj := mset.At(m).Obj()
 				mName := mObj.Name()
 				if fn, ok := mObj.(*types.Func); ok {
-					if sig, ok := fn.Type().(*types.Signature); ok && isWellKnownStructuralMethod(mName, sig) {
+					if sig, ok := fn.Type().(*types.Signature); ok &&
+						(isWellKnownStructuralMethod(mName, sig) || (gormV1 && isGormV1Hook(mName, sig))) {
 						creditPromoted(obj, mset, mName)
 					}
 				}
