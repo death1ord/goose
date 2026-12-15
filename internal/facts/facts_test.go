@@ -364,3 +364,146 @@ func TestSharedFieldInTest(t *testing.T) {
 		t.Errorf("expected OptionsTarget.Optional to be credited via TargetAlias reflection, got 0")
 	}
 }
+
+func TestLeakChecksFollowLiteralsBareReturnsAndClosingWrites(t *testing.T) {
+	files := map[string]string{
+		"go.mod": "module testmod\n\ngo 1.24\n",
+		"leaks.go": `package testmod
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+)
+
+type poller struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// Handled: the CancelFunc is stored in a composite literal.
+func storesCancelInLiteral(parent context.Context) *poller {
+	ctx, cancel := context.WithCancel(parent)
+	return &poller{ctx: ctx, cancel: cancel}
+}
+
+// Leak: the literal holds ctx, not cancel.
+func leaksCancelBesideLiteral(parent context.Context) *poller {
+	ctx, cancel := context.WithCancel(parent)
+	_ = cancel
+	return &poller{ctx: ctx}
+}
+
+// Handled: a bare return hands the named result to the caller.
+func bareReturnsResp(c *http.Client, url string) (resp *http.Response, err error) {
+	resp, err = c.Get(url)
+	return
+}
+
+// Leak: resp is not a named result, so the bare return drops it.
+func bareReturnDropsResp(c *http.Client, url string) (code int, err error) {
+	resp, err := c.Get(url)
+	if err != nil {
+		return
+	}
+	code = resp.StatusCode
+	return
+}
+
+// Leak: the bare return belongs to the closure, not to this function.
+func closureBareReturnDropsResp(c *http.Client, url string) (resp *http.Response, err error) {
+	resp, err = c.Get(url)
+	func() {
+		if err != nil {
+			return
+		}
+	}()
+	return nil, err
+}
+
+// Handled: (*http.Response).Write closes the body.
+func writesResp(c *http.Client, url string) (string, error) {
+	resp, err := c.Get(url)
+	if err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	if err := resp.Write(&buf); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// Leak: http.Header.Write does not close the body.
+func writesHeaderOnly(c *http.Client, url string) string {
+	resp, err := c.Get(url)
+	if err != nil {
+		return ""
+	}
+	var buf bytes.Buffer
+	_ = resp.Header.Write(&buf)
+	return buf.String()
+}
+`,
+		"leaks_test.go": `package testmod
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+// Handled: a ResponseRecorder result has an in-memory body.
+func TestRecorderResult(t *testing.T) {
+	rec := httptest.NewRecorder()
+	http.NotFoundHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	res := rec.Result()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatal(res.StatusCode)
+	}
+}
+
+// Leak: a response from a test server has a real network body.
+func TestServerResponse(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	res, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.StatusCode
+}
+`,
+	}
+	dir := writeTestModule(t, files)
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatalf("loader.Load failed: %v", err)
+	}
+	proj := facts.Build(ld)
+
+	got := map[string]bool{}
+	for _, ff := range proj.Files {
+		for _, gi := range ff.GoIssues {
+			if gi.Kind == "context-leak" || gi.Kind == "unclosed-body" {
+				got[gi.Kind+":"+gi.Symbol] = true
+			}
+		}
+	}
+	want := []string{
+		"context-leak:leaksCancelBesideLiteral",
+		"unclosed-body:bareReturnDropsResp",
+		"unclosed-body:closureBareReturnDropsResp",
+		"unclosed-body:writesHeaderOnly",
+		"unclosed-body:TestServerResponse",
+	}
+	for _, w := range want {
+		if !got[w] {
+			t.Errorf("missing true leak %s; got %v", w, got)
+		}
+		delete(got, w)
+	}
+	for extra := range got {
+		t.Errorf("false positive %s", extra)
+	}
+}

@@ -539,9 +539,13 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 					calledObjs[obj] = true
 				}
 			}
-			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "Close" {
-				if rootObj := rootIdentObj(sel.X, info); rootObj != nil {
-					closedObjs[rootObj] = true
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+				// (*http.Response).Write closes the body after sending it.
+				m, _ := info.Uses[sel.Sel].(*types.Func)
+				if sel.Sel.Name == "Close" || (m != nil && m.FullName() == "(*net/http.Response).Write") {
+					if rootObj := rootIdentObj(sel.X, info); rootObj != nil {
+						closedObjs[rootObj] = true
+					}
 				}
 			}
 			for _, arg := range x.Args {
@@ -580,9 +584,41 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 					}
 				}
 			}
+		case *ast.CompositeLit:
+			// Storing cancel in a literal (&T{cancel: cancel}) escapes it.
+			for _, elt := range x.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					elt = kv.Value
+				}
+				if id, ok := elt.(*ast.Ident); ok {
+					if obj := info.Uses[id]; obj != nil {
+						escapedObjs[obj] = true
+					}
+				}
+			}
 		}
 		return true
 	})
+
+	// A bare return hands the named results to the caller. Returns inside
+	// closures belong to the closure, so they are skipped.
+	if fn.Type.Results != nil {
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false
+			}
+			if ret, ok := n.(*ast.ReturnStmt); ok && len(ret.Results) == 0 {
+				for _, fld := range fn.Type.Results.List {
+					for _, name := range fld.Names {
+						if obj := info.Defs[name]; obj != nil {
+							escapedObjs[obj] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
@@ -631,7 +667,9 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 				if obj == nil {
 					obj = info.Uses[resIdent]
 				}
-				if obj != nil && !closedObjs[obj] && !escapedObjs[obj] {
+				// A ResponseRecorder's Result has an in-memory body: nothing to leak.
+				inMemory := calleePkg == "net/http/httptest" && calleeName == "Result"
+				if obj != nil && !closedObjs[obj] && !escapedObjs[obj] && !inMemory {
 					tStr := obj.Type().String()
 					if tStr == "*net/http.Response" {
 						pos := fset.Position(resIdent.Pos())
