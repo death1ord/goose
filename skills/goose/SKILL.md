@@ -28,18 +28,21 @@ Configure the MCP server in your agent settings:
 }
 ```
 Available MCP tools:
-- `goose_check_all` — Run all 4 engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. Accepts optional `pprof` (comma-separated CPU/heap `.pb.gz` profiles) to weight findings by runtime hotness.
-- `goose_dead_code` — Run dead-code, Go correctness, and algorithmic/data-structure optimization checks (also accepts optional `pprof`).
-- `goose_health` — Compute complexity, CRAP scores, hotspots, coverage gaps, and 0–100 score (also accepts optional `pprof`).
-- `goose_architecture`, `goose_dupes`, `goose_audit` — Run individual engines.
-- `goose_trace` — Trace symbol liveness (`path/to/file.go:Symbol`) before deleting.
-- `goose_fix` — Preview (`dry_run: true`) or apply (`dry_run: false`) safe auto-removals with `go build` rollback verification (requires clean git tree unless `force: true`).
+- `goose_check_all` — Run all 4 engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. Accepts optional `polyrepo` (hybrid library+cmd roots) and `pprof` (comma-separated CPU/heap `.pb.gz` profiles) to weight findings by runtime hotness.
+- `goose_dead_code` — Run dead-code, Go correctness, and algorithmic/data-structure optimization checks (accepts `polyrepo` and `pprof`).
+- `goose_health` — Compute complexity, CRAP scores, hotspots, coverage gaps, and 0–100 score (accepts `polyrepo` and `pprof`).
+- `goose_architecture`, `goose_dupes`, `goose_audit` — Run individual engines (`goose_audit` accepts `polyrepo`).
+- `goose_trace` — Trace symbol liveness (`path/to/file.go:Symbol`) before deleting (accepts `polyrepo`).
+- `goose_fix` — Preview (`dry_run: true`) or apply (`dry_run: false`) safe auto-removals with `go build` + test-compile rollback verification (requires clean git tree unless `force: true`; non-`internal` exports are protected unless `fix_exports: true`).
 - `goose_explain` — Get detailed rule explanations and remediation steps.
 
 ### Via CLI
 ```bash
 # Default invocation runs all 4 engines (dead-code, architecture, health, dupes) in one pass
 goose --format json
+
+# Hybrid polyrepo mode (repos exporting public packages alongside cmd/ binaries)
+goose --polyrepo --format json
 
 # Weight findings with CPU / heap pprof profiles (escalates >=1% cumulative hot-path warns to error)
 goose --pprof cpu.prof --mem-profile mem.prof --format json
@@ -80,9 +83,10 @@ goose dead-code --trace internal/pkg/file.go:SymbolName
 Do **not** manually delete dozens of unused declarations by hand when `auto_fixable: true`. Let `goose fix` remove them AST-safely and verify the build:
 ```bash
 goose fix --dry-run
-goose fix --yes          # requires clean git worktree; pass --force if dirty
+goose fix --yes                # requires clean git worktree; pass --force if dirty
+goose fix --yes --fix-exports  # opt in to removing exported symbols/files outside internal/ and main
 ```
-`goose fix --yes` automatically runs `go build ./...` and compiles the tests (`go list -test -export ./...`) after applying edits, then rolls back the edits to any file that breaks compilation and keeps the rest.
+`goose fix --yes` automatically runs `go build ./...` and compiles the tests (`go list -test -export ./...`) after applying edits, then rolls back the edits to any file that breaks compilation and keeps the rest. By default, exported symbols and files outside `internal/` and `main` packages are marked `auto_fixable: false` to protect downstream polyrepo consumers; pass `--fix-exports` (or MCP `fix_exports: true`) only after confirming no external callers depend on them.
 
 ### Step 4: Fix Semantic Go Correctness, Concurrency, Leak, and Security Issues
 These findings require targeted code edits (opt-in rules can be enabled in `.gooserc.json`):

@@ -391,20 +391,22 @@ func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(candidates []string, l
 		return
 	}
 	aliasToPkg := map[string]string{}
-	var dotPkgs []string
+	aliasToDefault := map[string]string{}
+	var dotPkgs []facts.ImportInfo
 	for _, imp := range ff.Imports {
 		if imp.Blank {
 			continue
 		}
 		if imp.Dot {
-			dotPkgs = append(dotPkgs, imp.Path)
+			dotPkgs = append(dotPkgs, imp)
 			continue
 		}
-		local := imp.Name
+		local := importLocalIdent(imp)
 		if local == "" {
-			local = path.Base(imp.Path)
+			continue
 		}
 		aliasToPkg[local] = imp.Path
+		aliasToDefault[local] = importLocalIdent(facts.ImportInfo{Path: imp.Path})
 	}
 	fset := a.Proj.Fset
 	ast.Inspect(tree, func(n ast.Node) bool {
@@ -428,15 +430,31 @@ func (a *Analysis) walkCalls(ff *facts.FileFacts, fn func(candidates []string, l
 		case *ast.SelectorExpr:
 			if id, ok := callee.X.(*ast.Ident); ok {
 				if pkgPath, ok := aliasToPkg[id.Name]; ok {
+					defName := aliasToDefault[id.Name]
+					if defName != "" {
+						addCand(defName + "." + callee.Sel.Name)
+					}
 					addCand(path.Base(pkgPath) + "." + callee.Sel.Name)
 					addCand(pkgPath + "." + callee.Sel.Name)
+					// Only add the explicit alias form when it isn't shadowing a
+					// different stdlib package (e.g., `import log "go.uber.org/zap"`).
+					if !isCommonStdPkgName(id.Name) || pkgPath == id.Name || strings.HasSuffix(pkgPath, "/"+id.Name) {
+						addCand(id.Name + "." + callee.Sel.Name)
+					}
+				} else if !isCommonStdPkgName(id.Name) {
+					// Local variable / receiver call (skip stdlib package names
+					// like `log` or `http` when the file didn't import that package,
+					// avoiding false positives on `log *zap.Logger`).
+					addCand(id.Name + "." + callee.Sel.Name)
 				}
-				addCand(id.Name + "." + callee.Sel.Name)
 			}
 		case *ast.Ident:
 			for _, dp := range dotPkgs {
-				addCand(path.Base(dp) + "." + callee.Name)
-				addCand(dp + "." + callee.Name)
+				if defName := importLocalIdent(facts.ImportInfo{Path: dp.Path}); defName != "" {
+					addCand(defName + "." + callee.Name)
+				}
+				addCand(path.Base(dp.Path) + "." + callee.Name)
+				addCand(dp.Path + "." + callee.Name)
 			}
 			addCand(callee.Name)
 		}
@@ -555,6 +573,19 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return len(s) > 0
+}
+
+func isCommonStdPkgName(name string) bool {
+	switch name {
+	case "fmt", "log", "slog", "http", "os", "io", "exec", "sql", "net", "time",
+		"json", "xml", "gob", "reflect", "unsafe", "sync", "atomic", "context",
+		"strings", "bytes", "strconv", "regexp", "filepath", "path", "math",
+		"rand", "crypto", "tls", "x509", "sha256", "md5", "sha1", "runtime",
+		"syscall", "testing", "flag", "sort", "slices", "maps", "errors", "url",
+		"template", "bufio", "binary", "hex", "base64":
+		return true
+	}
+	return false
 }
 
 func (a *Analysis) bannedExports(pack *RulePack, rl *PackRule, sev config.Severity, exportedByPkg map[string][]*facts.Entity, inZone func(string) bool) []*report.Finding {

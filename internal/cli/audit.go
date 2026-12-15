@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -253,7 +254,7 @@ func computeAuditAttribution(ctx context.Context, f *Flags, cfg *config.Config, 
 	if gate != "new-only" || (len(dcScoped) == 0 && len(complexScoped) == 0 && (dupRes == nil || len(dupRes.Groups) == 0)) {
 		return attr, dupIntroduced, false
 	}
-	base, err := baseSnapshot(ctx, cfg, mergeBase)
+	base, err := baseSnapshot(ctx, f, cfg, mergeBase)
 	if err != nil {
 		if !f.Quiet {
 			fmt.Fprintf(os.Stderr, "Note: base snapshot unavailable (%v); every finding counts as introduced.\n", err)
@@ -365,22 +366,42 @@ type snapshot struct {
 	dupKeys     map[string]bool
 }
 
-// baseSnapshot analyzes the merge-base commit in a detached worktree.
-func baseSnapshot(ctx context.Context, cfg *config.Config, mergeBase string) (*snapshot, error) {
-	tmp, err := os.MkdirTemp("", "goose-base-*")
-	if err != nil {
-		return nil, err
+// baseSnapshot analyzes the merge-base commit in a detached worktree. When
+// possible, the worktree is created adjacent to the repository root so relative
+// polyrepo `replace ../sibling` and parent `../go.work` paths continue to resolve.
+func baseSnapshot(ctx context.Context, f *Flags, cfg *config.Config, mergeBase string) (*snapshot, error) {
+	repo := gitx.Open(cfg.Root)
+	var tmp string
+	var err error
+	if repo.Root != "" {
+		if parent := filepath.Dir(repo.Root); parent != "" && parent != repo.Root {
+			tmp, err = os.MkdirTemp(parent, ".goose-base-*")
+		}
+	}
+	if tmp == "" || err != nil {
+		tmp, err = os.MkdirTemp("", "goose-base-*")
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer os.RemoveAll(tmp)
-	repo := gitx.Open(cfg.Root)
 	cleanup, err := repo.Worktree(tmp, mergeBase)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
+	baseRoot := tmp
+	if repo.Root != "" && cfg.Root != repo.Root {
+		if rel, rerr := filepath.Rel(repo.Root, cfg.Root); rerr == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+			baseRoot = filepath.Join(tmp, rel)
+		}
+	}
 	baseCfg := *cfg
-	baseCfg.Root = tmp
-	ec, err := engine.LoadAndBuild(ctx, &baseCfg, false)
+	baseCfg.Root = baseRoot
+	prodDC := f.Production || f.ProductionDC || f.BoolExtra["--production-dead-code"] || cfg.ProdFor("dead-code")
+	includeEntry := f.IncludeEntryExports || cfg.IncludeEntryExports
+	tests := !prodDC
+	ec, err := engine.LoadAndBuild(ctx, &baseCfg, tests)
 	if err != nil {
 		return nil, err
 	}
@@ -390,13 +411,17 @@ func baseSnapshot(ctx context.Context, cfg *config.Config, mergeBase string) (*s
 		complexCC:   map[string]int{},
 		dupKeys:     map[string]bool{},
 	}
-	doc := ec.DeadCode(deadcode.Options{})
+	doc := ec.DeadCode(deadcode.Options{
+		Production:          prodDC,
+		IncludeEntryExports: includeEntry,
+	})
 	for _, x := range doc.Findings {
 		if !x.Hidden {
 			s.dcKeys[deadcode.BaselineKey(x)] = true
 		}
 	}
-	res := ec.Health(engine.HealthInput{Options: health.Options{Complexity: true}})
+	prodH := f.Production || f.ProductionH || f.BoolExtra["--production-health"] || cfg.ProdFor("health")
+	res := ec.Health(engine.HealthInput{Options: health.Options{Complexity: true, Production: prodH}})
 	for _, hf := range res.Findings {
 		if len(hf.Exceeded) == 0 {
 			continue
@@ -404,7 +429,11 @@ func baseSnapshot(ctx context.Context, cfg *config.Config, mergeBase string) (*s
 		s.complexKeys[hf.Path+"|"+hf.Name] = true
 		s.complexCC[hf.Path+"|"+hf.Name] = hf.Cyclomatic
 	}
-	dres := ec.Dupes(dupes.FromConfig(cfg), nil)
+	dOpts := dupes.FromConfig(cfg)
+	if f.Production || f.ProductionDupes || f.BoolExtra["--production-dupes"] || cfg.ProdFor("dupes") {
+		dOpts.Ignore = prodDupIgnore(cfg)
+	}
+	dres := ec.Dupes(dOpts, nil)
 	for _, g := range dres.Groups {
 		s.dupKeys[g.Fingerprint+":"+strconv.Itoa(len(g.Instances))] = true
 	}

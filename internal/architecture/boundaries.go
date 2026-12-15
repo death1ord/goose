@@ -310,6 +310,25 @@ func (a *Analysis) deepImports(production bool) []*report.Finding {
 		return nil
 	}
 	mod := a.Proj.Module.Path
+	var extMods []string
+	for _, req := range a.Proj.Module.Requires {
+		if req != "" && req != mod {
+			extMods = append(extMods, req)
+		}
+	}
+	for _, tm := range a.Proj.Module.TransitiveModules {
+		if tm != "" && tm != mod {
+			extMods = append(extMods, tm)
+		}
+	}
+	isExternalSubmodule := func(ipath string) bool {
+		for _, em := range extMods {
+			if ipath == em || strings.HasPrefix(ipath, em+"/") {
+				return true
+			}
+		}
+		return false
+	}
 	var out []*report.Finding
 	for _, ff := range a.sortedFiles() {
 		if ff.InTest && production {
@@ -322,6 +341,12 @@ func (a *Analysis) deepImports(production bool) []*report.Finding {
 		fromSub := topSubtree(mod, ff.PkgPath)
 		for _, imp := range ff.Imports {
 			if imp.Path == ff.PkgPath {
+				continue
+			}
+			// Never flag external dependencies (including external nested
+			// submodules sharing the module path prefix) as module-internal
+			// deep imports.
+			if isExternalSubmodule(imp.Path) {
 				continue
 			}
 			isDeep := false

@@ -200,6 +200,9 @@ func buildRunContext(ctx context.Context, f *Flags, syntaxOnly bool) (*engine.Co
 	if len(f.BuildTags) > 0 {
 		cfg.BuildTags = f.BuildTags
 	}
+	if f.Polyrepo {
+		cfg.Polyrepo = true
+	}
 	cfg.NoCache = f.NoCache
 	tests := !cfg.ProdFor("dead-code") || !f.Production
 	var ec *engine.Context
@@ -431,7 +434,7 @@ func registerCommands() {
 		Name:      "fix",
 		Summary:   "Auto-remove unused code: files, symbols, stale suppressions, unused deps",
 		Run:       runFix,
-		BoolFlags: []string{"--dry-run", "--yes", "--force"},
+		BoolFlags: []string{"--dry-run", "--yes", "--force", "--fix-exports"},
 	})
 
 	Register(&Command{
@@ -861,6 +864,7 @@ func runFix(ctx context.Context, f *Flags) int {
 	doc := ec.DeadCode(deadcode.Options{
 		Production:          cfg.ProdFor("dead-code") || f.Production,
 		IncludeEntryExports: f.IncludeEntryExports || cfg.IncludeEntryExports,
+		FixExports:          f.BoolExtra["--fix-exports"] || cfg.Fix.IncludeExports,
 	})
 	plan := goosefix.Build(cfg.Root, doc.Findings)
 	plan.BuildTags = cfg.BuildTags
@@ -2087,7 +2091,8 @@ Run 'goose <command> --help' for command flags. Global flags:
   --fail-on-issues      gate findings       --ci          sarif + fail + quiet
   --changed-since       git ref scope       --baseline    compare to baseline
   --pprof               pprof profile(s)    --cpu-profile / --mem-profile
-  --production          drop test files     --all         run all 4 engines`)
+  --production          drop test files     --polyrepo    hybrid library+cmd roots
+  --all                 run all 4 engines`)
 }
 
 // ---------------------------------------------------------------------------

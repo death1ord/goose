@@ -34,6 +34,9 @@ type Options struct {
 	Production bool
 	// IncludeEntryExports reports unused exports in entry packages too.
 	IncludeEntryExports bool
+	// FixExports allows goose fix to auto-remove exported symbols and files
+	// outside internal/ and main packages.
+	FixExports bool
 	// ShowCascade lists findings that an unused file would otherwise hide.
 	ShowCascade bool
 	// Std is the resolved Go standard-library package set. When nil, deadcode
@@ -135,6 +138,12 @@ func Run(a *Analysis) *Result {
 		if sev == config.Off {
 			continue
 		}
+		fixExports := a.Opts.FixExports || a.Cfg.Fix.IncludeExports
+		fileAutoFix := fixExports || isInternalOrMainPkg(ff.PkgPath, ff.PkgName)
+		fileDesc := "Delete the file, or add its package as an entry point."
+		if !fileAutoFix {
+			fileDesc = "Delete the file (pass --fix-exports to auto-remove non-internal packages), or add its package as an entry point."
+		}
 		f := &report.Finding{
 			Kind: "unused-file", Rule: "unused-files", Path: ff.Rel,
 			Message:  "Package is not reachable from any entry point",
@@ -142,8 +151,8 @@ func Run(a *Analysis) *Result {
 			ID:       report.Fingerprint("unused-file", ff.Rel),
 			Extra:    map[string]any{"package": ff.PkgPath},
 			Actions: []report.Action{{
-				Type: "remove-file", Description: "Delete the file, or add its package as an entry point.",
-				AutoFixable: true,
+				Type: "remove-file", Description: fileDesc,
+				AutoFixable: fileAutoFix,
 			}},
 		}
 		r.Findings = append(r.Findings, f)
@@ -151,7 +160,9 @@ func Run(a *Analysis) *Result {
 	}
 
 	// 2. Symbols.
-	live := a.computeLiveEntities(entries)
+	publicTypes, publicEmbedded := a.computePublicSurface(entries)
+	live := a.computeLiveEntities(entries, publicTypes, publicEmbedded)
+	fixExports := a.Opts.FixExports || a.Cfg.Fix.IncludeExports
 	for _, e := range sortedEntities(a.Proj) {
 		if e.Local || e.InterfaceMethod {
 			continue
@@ -169,9 +180,11 @@ func Run(a *Analysis) *Result {
 		if live[e.Key] {
 			continue
 		}
-		// Entry packages keep their exported API: a framework or a plugin host
-		// reads it through the package path with no import in the repo.
-		if e.Exported && entries[e.PkgPath] && !a.Opts.IncludeEntryExports {
+		// Entry packages keep their exported API: a framework, plugin host, or
+		// downstream polyrepo reads it through the package path with no import
+		// in this repo. Transitive public API types and embedded structs that
+		// promote exported API are preserved too.
+		if !a.Opts.IncludeEntryExports && a.isPublicAPIEntity(e, entries, publicTypes, publicEmbedded) {
 			continue
 		}
 		if e.Exported && a.ignoreExport(ff.Rel, e.Name) {
@@ -197,7 +210,7 @@ func Run(a *Analysis) *Result {
 			Severity: sev,
 			ID:       DeadFindingID(kind, ff.Rel, e),
 			Extra:    entityExtra(e),
-			Actions:  DefaultActions(kind),
+			Actions:  symbolActions(kind, e, fixExports),
 		}
 		// Cascade hiding: nothing in an unused file is reported separately.
 		if (reportedFiles[ff.Rel] || deadPkg[e.PkgPath]) && !a.Opts.ShowCascade {
@@ -213,12 +226,12 @@ func Run(a *Analysis) *Result {
 	r.runDuplicateExports(a)
 	r.runDeprecatedExports(a)
 	r.runPrivateTypeLeaks(a)
-	r.runWriteOnly(a, live)
+	r.runWriteOnly(a, live, entries, publicTypes)
 	r.runCanBeUnexported(a, live, entries)
-	r.runUnusedInterfaceMethods(a, live, entries)
-	r.runUnusedParamsAndReceivers(a, live)
+	r.runUnusedInterfaceMethods(a, live, entries, publicTypes)
+	r.runUnusedParamsAndReceivers(a, live, entries, publicTypes)
 	r.runStructPadding(a, live)
-	r.runGoIssues(a)
+	r.runGoIssues(a, entries)
 	r.runFeatureFlags(a)
 
 	// 4. Suppression hygiene.
@@ -254,9 +267,108 @@ func (a *Analysis) validUses(e *facts.Entity) []facts.UseSite {
 	return out
 }
 
+// computePublicSurface computes the transitive set of project types exposed by
+// entry/public packages (via exported signatures, exported struct fields, and
+// embedded structs, including unexported embedded structs that promote exported
+// methods/fields on exported public structs).
+func (a *Analysis) computePublicSurface(entries map[string]bool) (publicTypes map[facts.Key]bool, publicEmbedded map[facts.Key]bool) {
+	publicTypes = map[facts.Key]bool{}
+	publicEmbedded = map[facts.Key]bool{}
+	var queue []facts.Key
+	addType := func(k facts.Key) {
+		if k == "" || publicTypes[k] {
+			return
+		}
+		if a.Proj.Entities[k] == nil {
+			return
+		}
+		publicTypes[k] = true
+		queue = append(queue, k)
+	}
+	for k, e := range a.Proj.Entities {
+		if e == nil || e.Local || e.TestFile || !e.Exported {
+			continue
+		}
+		if e.Recv != "" && !ast.IsExported(e.Recv) {
+			continue
+		}
+		ff := a.Proj.Files[e.File]
+		inPublic := entries[e.PkgPath] || (ff != nil && a.isPublicPackage(e.PkgPath, ff.Rel))
+		if !inPublic {
+			continue
+		}
+		if e.Kind == facts.KindType || e.Kind == facts.KindInterface {
+			addType(k)
+		}
+		for _, ref := range a.Proj.SignatureTypes[k] {
+			addType(ref)
+		}
+	}
+	// Pre-index methods by receiver type so public types propagate their exported
+	// method signatures transitively too.
+	methodsByType := map[facts.Key][]facts.Key{}
+	for k, e := range a.Proj.Entities {
+		if e != nil && e.Kind == facts.KindMethod && e.Exported && e.Recv != "" && !e.InterfaceMethod {
+			tk := facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)
+			methodsByType[tk] = append(methodsByType[tk], k)
+		}
+	}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for _, ref := range a.Proj.SignatureTypes[curr] {
+			addType(ref)
+		}
+		for _, emb := range a.Proj.EmbeddedTypes[curr] {
+			if a.Proj.Entities[emb] != nil {
+				publicEmbedded[emb] = true
+				addType(emb)
+			}
+		}
+		for _, mk := range methodsByType[curr] {
+			for _, ref := range a.Proj.SignatureTypes[mk] {
+				addType(ref)
+			}
+		}
+	}
+	return publicTypes, publicEmbedded
+}
+
+// isPublicAPIEntity reports whether an entity is part of the module's externally
+// consumable public API surface (direct entry/public export, exported method or
+// field of a transitively exposed type, exported method promoted through an
+// embedded struct of a public type, or an embedded field of a public struct).
+func (a *Analysis) isPublicAPIEntity(e *facts.Entity, entries map[string]bool, publicTypes, publicEmbedded map[facts.Key]bool) bool {
+	if e == nil {
+		return false
+	}
+	if e.Exported && entries[e.PkgPath] {
+		return true
+	}
+	ff := a.Proj.Files[e.File]
+	if e.Exported && ff != nil && a.isPublicPackage(e.PkgPath, ff.Rel) {
+		return true
+	}
+	if e.Recv != "" {
+		ownerKey := facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)
+		if e.Exported && (publicTypes[ownerKey] || publicEmbedded[ownerKey]) {
+			return true
+		}
+		// Unexported embedded field (e.g. `type Client struct { base }`) on a
+		// public struct promotes methods/fields into Client's public API.
+		if e.Kind == facts.KindField && e.Field != nil && e.Field.Embedded && publicTypes[ownerKey] {
+			return true
+		}
+	}
+	if (e.Kind == facts.KindType || e.Kind == facts.KindInterface) && e.Exported && publicTypes[e.Key] {
+		return true
+	}
+	return false
+}
+
 // computeLiveEntities computes entity liveness, eliminating mutually recursive
 // and transitive dead unexported call/reference cycles (e.g. deadA <-> deadB).
-func (a *Analysis) computeLiveEntities(entries map[string]bool) map[facts.Key]bool {
+func (a *Analysis) computeLiveEntities(entries map[string]bool, publicTypes, publicEmbedded map[facts.Key]bool) map[facts.Key]bool {
 	baseAlive := map[facts.Key]bool{}
 	usesByKey := map[facts.Key][]facts.UseSite{}
 	for k, e := range a.Proj.Entities {
@@ -280,8 +392,9 @@ func (a *Analysis) computeLiveEntities(entries map[string]bool) map[facts.Key]bo
 
 	// Build forward edges (caller -> callee) and seed roots for reachability of
 	// unexported entities. Any exported entity, intrinsic root (main/init/test),
-	// or entity referenced from a non-entity context (package-level init,
-	// interface satisfaction, reflection tag, compiler directive, inactive
+	// transitive public-API method (including promoted methods on embedded
+	// structs), or entity referenced from a non-entity context (package-level
+	// init, interface satisfaction, reflection tag, compiler directive, inactive
 	// build-tag file) is a root.
 	reachable := map[facts.Key]bool{}
 	callees := map[facts.Key][]facts.Key{}
@@ -297,8 +410,10 @@ func (a *Analysis) computeLiveEntities(entries map[string]bool) map[facts.Key]bo
 		if e == nil {
 			continue
 		}
+		isPromotedPublic := e.Exported && e.Recv != "" && (publicTypes[facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)] || publicEmbedded[facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)])
 		if (e.Func != nil && (e.Func.IsMain || e.Func.IsInit)) ||
 			(e.TestFile && isRootTestName(e.Name)) ||
+			isPromotedPublic ||
 			(e.Exported && (e.Recv == "" || ast.IsExported(e.Recv)) && (baseAlive[k] || entries[e.PkgPath])) {
 			enqueue(k)
 		}
@@ -468,6 +583,29 @@ func DefaultActions(kind string) []report.Action {
 	return nil
 }
 
+func isInternalOrMainPkg(pkgPath, pkgName string) bool {
+	return pkgName == "main" || strings.Contains("/"+pkgPath+"/", "/internal/")
+}
+
+// symbolActions returns actions for e, keeping non-internal exported API
+// declarations non-auto-fixable by default so `goose fix` cannot silently
+// delete public polyrepo APIs whose callers live in external repositories.
+func symbolActions(kind string, e *facts.Entity, fixExports bool) []report.Action {
+	actions := DefaultActions(kind)
+	if len(actions) == 0 || e == nil || fixExports {
+		return actions
+	}
+	if isInternalOrMainPkg(e.PkgPath, e.PkgName) {
+		return actions
+	}
+	isPublicDecl := e.Exported && (e.Recv == "" || ast.IsExported(e.Recv))
+	if isPublicDecl {
+		actions[0].AutoFixable = false
+		actions[0].Description = "Delete the declaration (pass --fix-exports to auto-remove non-internal exports)."
+	}
+	return actions
+}
+
 // ---------------------------------------------------------------------------
 // Dependencies.
 // ---------------------------------------------------------------------------
@@ -515,7 +653,14 @@ func (r *Result) runDependencies(a *Analysis) {
 	if rootDir == "" {
 		rootDir = a.Proj.Module.Dir
 	}
+	transitive := map[string]bool{}
+	for _, tm := range a.Proj.Module.TransitiveModules {
+		transitive[tm] = true
+	}
 	for _, mod := range mods {
+		for _, tm := range mod.TransitiveModules {
+			transitive[tm] = true
+		}
 		goModRel := relGoModPath(rootDir, mod.Dir)
 		replaced := map[string]bool{}
 		for _, p := range mod.Replaces {
@@ -529,10 +674,18 @@ func (r *Result) runDependencies(a *Analysis) {
 				continue
 			}
 			used := false
-			for ipath := range imported {
-				if ipath == req || strings.HasPrefix(ipath, req+"/") {
+			for _, tl := range mod.Tools {
+				if tl == req || strings.HasPrefix(tl, req+"/") {
 					used = true
 					break
+				}
+			}
+			if !used {
+				for ipath := range imported {
+					if ipath == req || strings.HasPrefix(ipath, req+"/") {
+						used = true
+						break
+					}
 				}
 			}
 			if !used {
@@ -544,6 +697,11 @@ func (r *Result) runDependencies(a *Analysis) {
 						break
 					}
 				}
+			}
+			if !used && transitive[req] {
+				// Direct require pinning a transitive dependency version under
+				// Go's Minimal Version Selection (e.g. CVE patch).
+				used = true
 			}
 			if used {
 				continue
@@ -1000,21 +1158,36 @@ func (r *Result) runPrivateTypeLeaks(a *Analysis) {
 		}
 		var leakedTypes []string
 		if e.DeclNode != nil {
+			typeParams := map[string]bool{}
+			addTPs := func(fl *ast.FieldList) {
+				if fl == nil {
+					return
+				}
+				for _, fld := range fl.List {
+					for _, nm := range fld.Names {
+						if nm != nil {
+							typeParams[nm.Name] = true
+						}
+					}
+				}
+			}
 			switch node := e.DeclNode.(type) {
 			case *ast.FuncDecl:
 				if node.Type != nil {
+					addTPs(node.Type.TypeParams)
 					if node.Type.Params != nil {
 						for _, fld := range node.Type.Params.List {
-							leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, fld.Type)...)
+							leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, fld.Type, typeParams)...)
 						}
 					}
 					if node.Type.Results != nil {
 						for _, fld := range node.Type.Results.List {
-							leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, fld.Type)...)
+							leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, fld.Type, typeParams)...)
 						}
 					}
 				}
 			case *ast.TypeSpec:
+				addTPs(node.TypeParams)
 				if st, ok := node.Type.(*ast.StructType); ok && st.Fields != nil {
 					for _, fld := range st.Fields.List {
 						isExp := len(fld.Names) == 0 // embedded
@@ -1025,15 +1198,15 @@ func (r *Result) runPrivateTypeLeaks(a *Analysis) {
 							}
 						}
 						if isExp {
-							leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, fld.Type)...)
+							leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, fld.Type, typeParams)...)
 						}
 					}
 				} else {
-					leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, node.Type)...)
+					leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, node.Type, typeParams)...)
 				}
 			case *ast.ValueSpec:
 				if node.Type != nil {
-					leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, node.Type)...)
+					leakedTypes = append(leakedTypes, findPrivateTypes(e.PkgPath, a.Proj, node.Type, typeParams)...)
 				}
 			}
 		} else {
@@ -1073,25 +1246,19 @@ func (r *Result) runPrivateTypeLeaks(a *Analysis) {
 	}
 }
 
-func findPrivateTypes(pkgPath string, proj *facts.Project, expr ast.Expr) []string {
+func findPrivateTypes(pkgPath string, proj *facts.Project, expr ast.Expr, typeParams map[string]bool) []string {
 	if expr == nil {
 		return nil
 	}
 	var out []string
-	ast.Inspect(expr, func(n ast.Node) bool {
-		switch t := n.(type) {
-		case *ast.SelectorExpr:
-			return false
-		case *ast.Ident:
-			if !ast.IsExported(t.Name) && !isBuiltinType(t.Name) {
-				tKey := facts.MakeKey(facts.KindType, pkgPath, "", t.Name)
-				iKey := facts.MakeKey(facts.KindInterface, pkgPath, "", t.Name)
-				if proj.Entities[tKey] != nil || proj.Entities[iKey] != nil {
-					out = append(out, t.Name)
-				}
+	facts.WalkTypeExprIdents(expr, func(name string) {
+		if !ast.IsExported(name) && !isBuiltinType(name) && !typeParams[name] {
+			tKey := facts.MakeKey(facts.KindType, pkgPath, "", name)
+			iKey := facts.MakeKey(facts.KindInterface, pkgPath, "", name)
+			if proj.Entities[tKey] != nil || proj.Entities[iKey] != nil {
+				out = append(out, name)
 			}
 		}
-		return true
 	})
 	return out
 }
@@ -1112,7 +1279,7 @@ func isBuiltinType(s string) bool {
 
 // runWriteOnly reports struct fields and package-level variables that are
 // written (assigned or initialized in a composite literal) but never read.
-func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool) {
+func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes map[facts.Key]bool) {
 	wantFields := a.Cfg.RuleEnabled("write-only-fields")
 	wantVars := a.Cfg.RuleEnabled("write-only-variables")
 	if !wantFields && !wantVars {
@@ -1129,6 +1296,7 @@ func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool) {
 		if a.skipFindings(ff) {
 			continue
 		}
+		inPublic := ff.PkgName != "main" && (entries[e.PkgPath] || a.isPublicPackage(e.PkgPath, ff.Rel))
 		switch e.Kind {
 		case facts.KindField:
 			if !wantFields {
@@ -1138,7 +1306,17 @@ func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool) {
 			if sev == config.Off {
 				continue
 			}
-			if e.Field != nil && len(e.Field.TagNames) > 0 && a.Proj.ReflectivePkgs[e.PkgPath] {
+			// Exported fields on public/entry structs (or transitively exposed
+			// API structs) are read by external polyrepo callers.
+			if e.Exported && !a.Opts.IncludeEntryExports {
+				ownerKey := facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)
+				if (inPublic && ast.IsExported(e.Recv)) || publicTypes[ownerKey] {
+					continue
+				}
+			}
+			// Exported fields with serialization/ORM tags are read by codecs
+			// (even when the codec lives in another package or external repo).
+			if e.Exported && e.Field != nil && len(e.Field.TagNames) > 0 {
 				continue
 			}
 			uses := a.validUses(e)
@@ -1169,6 +1347,9 @@ func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool) {
 			}
 			sev := a.Cfg.RuleSeverity("write-only-variables", ff.Rel)
 			if sev == config.Off {
+				continue
+			}
+			if e.Exported && inPublic && !a.Opts.IncludeEntryExports {
 				continue
 			}
 			uses := a.validUses(e)
@@ -1280,17 +1461,37 @@ func (a *Analysis) ignoreExport(rel, name string) bool {
 }
 
 func (a *Analysis) isPublicPackage(pkgPath, rel string) bool {
-	for _, p := range a.Cfg.PublicPackages {
-		if p == pkgPath || config.MatchPath(p, pkgPath) || config.MatchPath(p, rel) {
-			return true
+	if len(a.Cfg.PublicPackages) > 0 {
+		matched := false
+		for _, p := range a.Cfg.PublicPackages {
+			if strings.HasPrefix(p, "!") {
+				neg := strings.TrimPrefix(p, "!")
+				if neg == pkgPath || config.MatchPath(neg, pkgPath) || config.MatchPath(neg, rel) {
+					return false
+				}
+				continue
+			}
+			if p == pkgPath || config.MatchPath(p, pkgPath) || config.MatchPath(p, rel) {
+				matched = true
+			}
 		}
+		return matched
+	}
+	if a.Cfg.Polyrepo {
+		if strings.Contains("/"+pkgPath+"/", "/internal/") {
+			return false
+		}
+		if ff := fileByRel(a, rel); ff != nil && ff.PkgName == "main" {
+			return false
+		}
+		return true
 	}
 	return false
 }
 
 // runUnusedInterfaceMethods reports explicit methods on live interfaces that
 // have zero call sites across the project.
-func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool, entries map[string]bool) {
+func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes map[facts.Key]bool) {
 	const rule = "unused-interface-methods"
 	if !a.Cfg.RuleEnabled(rule) {
 		return
@@ -1302,7 +1503,7 @@ func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool,
 		if e.TestFile && a.Opts.Production {
 			continue
 		}
-		if e.Exported && e.PkgName != "main" && entries[e.PkgPath] && !a.Opts.IncludeEntryExports {
+		if e.Exported && e.PkgName != "main" && (entries[e.PkgPath] || publicTypes[e.Key]) && !a.Opts.IncludeEntryExports {
 			continue
 		}
 		ff := a.Proj.Files[e.File]
@@ -1312,6 +1513,12 @@ func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool,
 		for _, mKey := range a.Proj.InterfaceMethods[e.Key] {
 			me := a.Proj.Entities[mKey]
 			if me == nil {
+				continue
+			}
+			// Interface methods whose signature matches a loaded external or
+			// Go structural interface (e.g., Read, Close, Error, String) may be
+			// invoked inside external dependencies (io.Copy, fmt, grpc, gorm).
+			if a.Proj.ExternalIfaceMethods[mKey] {
 				continue
 			}
 			hasCall := false
@@ -1353,7 +1560,7 @@ func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool,
 
 // runUnusedParamsAndReceivers reports unused function/method parameters and
 // unused method receivers on live functions and methods.
-func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]bool) {
+func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes map[facts.Key]bool) {
 	wantParams := a.Cfg.RuleEnabled("unused-parameters")
 	wantRecv := a.Cfg.RuleEnabled("unused-receivers")
 	if !wantParams && !wantRecv {
@@ -1370,14 +1577,21 @@ func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]boo
 		if a.skipFindings(ff) {
 			continue
 		}
-		hasContractUse := false
-		for _, u := range a.Proj.Uses[e.Key] {
-			if u.Kind == "iface" || u.Kind == "directive" {
-				hasContractUse = true
-				break
+		hasContractUse := a.Proj.UsedAsFuncVal[e.Key]
+		if !hasContractUse {
+			for _, u := range a.Proj.Uses[e.Key] {
+				if u.Kind == "iface" || u.Kind == "directive" {
+					hasContractUse = true
+					break
+				}
 			}
 		}
-		if wantParams && !hasContractUse && len(e.Func.UnusedParams) > 0 {
+		// Exported functions/methods in public/entry packages (or on transitively
+		// exposed public API types) have externally-bound signatures.
+		isPublicSignature := e.Exported && ff.PkgName != "main" && !a.Opts.IncludeEntryExports &&
+			(entries[e.PkgPath] || a.isPublicPackage(e.PkgPath, ff.Rel) ||
+				(e.Recv != "" && publicTypes[facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)]))
+		if wantParams && !hasContractUse && !isPublicSignature && len(e.Func.UnusedParams) > 0 {
 			sev := a.Cfg.RuleSeverity("unused-parameters", ff.Rel)
 			if sev != config.Off {
 				for _, p := range e.Func.UnusedParams {
@@ -1398,7 +1612,7 @@ func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]boo
 				}
 			}
 		}
-		if wantRecv && e.Func.UnusedReceiver != nil {
+		if wantRecv && !hasContractUse && e.Func.UnusedReceiver != nil {
 			p := e.Func.UnusedReceiver
 			sev := a.Cfg.RuleSeverity("unused-receivers", ff.Rel)
 			if sev != config.Off && !a.suppressedAt(e.File, p.Line, "unused-receiver") && !a.suppressedAt(e.File, e.Line, "unused-receiver") {
@@ -1462,7 +1676,7 @@ func (r *Result) runStructPadding(a *Analysis, live map[facts.Key]bool) {
 }
 
 // runGoIssues emits Go runtime hazard and security findings collected per file.
-func (r *Result) runGoIssues(a *Analysis) {
+func (r *Result) runGoIssues(a *Analysis, entries map[string]bool) {
 	for _, ff := range sortedFiles(a.Proj) {
 		if ff.InTest && a.Opts.Production {
 			continue
@@ -1470,9 +1684,15 @@ func (r *Result) runGoIssues(a *Analysis) {
 		if a.Proj.SkippedFiles[ff.Rel] || a.skipFindings(ff) {
 			continue
 		}
+		inPublic := ff.PkgName != "main" && (entries[ff.PkgPath] || a.isPublicPackage(ff.PkgPath, ff.Rel))
 		seenOcc := map[string]int{}
 		for _, iss := range ff.GoIssues {
 			if ff.InTest && (iss.Kind == "secret-in-code" || iss.Kind == "security-sink") {
+				continue
+			}
+			// Exported sync.RWMutex in a public/library package may be RLock'd
+			// by external polyrepo consumers.
+			if iss.Kind == "rwmutex-never-rlocked" && iss.Extra["exported_lock"] == "true" && inPublic {
 				continue
 			}
 			sev := a.Cfg.RuleSeverity(iss.Rule, ff.Rel)
@@ -2170,9 +2390,33 @@ func locateGoModLine(dir, modulePath string) (int, int) {
 	if err != nil {
 		return 1, 0
 	}
+	inRequireBlock := false
 	for i, line := range strings.Split(string(data), "\n") {
-		if strings.Contains(line, modulePath) {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "require (") || trim == "require(" {
+			inRequireBlock = true
+			continue
+		}
+		if inRequireBlock && trim == ")" {
+			inRequireBlock = false
+			continue
+		}
+		if strings.HasPrefix(trim, "module ") || strings.HasPrefix(trim, "replace ") {
+			continue
+		}
+		fields := strings.Fields(trim)
+		if inRequireBlock && len(fields) >= 1 && fields[0] == modulePath {
 			return i + 1, strings.Index(line, modulePath)
+		}
+		if len(fields) >= 2 && fields[0] == "require" && fields[1] == modulePath {
+			return i + 1, strings.Index(line, modulePath)
+		}
+	}
+	for i, line := range strings.Split(string(data), "\n") {
+		for _, tok := range strings.Fields(line) {
+			if tok == modulePath {
+				return i + 1, strings.Index(line, modulePath)
+			}
 		}
 	}
 	return 1, 0

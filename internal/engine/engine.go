@@ -210,7 +210,7 @@ func (c *Context) Dupes(o dupes.Options, changedSince map[string]bool) *dupes.Re
 var defaultDupesIgnores = []string{
 	"**/.next/**", "**/.nuxt/**", "**/.svelte-kit/**", "**/.turbo/**",
 	"**/.parcel-cache/**", "**/.vite/**", "**/.cache/**", "**/out/**",
-	"**/storybook-static/**", "**/*.test.*", "**/*.spec.*", "**/__tests__/**",
+	"**/storybook-static/**", "**/*_test.go", "**/*.test.*", "**/*.spec.*", "**/__tests__/**",
 	"**/__mocks__/**",
 }
 
@@ -401,20 +401,42 @@ func IsStdPath(spec string, std map[string]bool) bool {
 	return deadcode.IsGorootStd(spec)
 }
 
-// importRoot extracts the module root of an import path.
+// importRoot extracts the Go module root of an import path (e.g.
+// "github.com/org/repo/pkg/sub" -> "github.com/org/repo", "gopkg.in/yaml.v3"
+// -> "gopkg.in/yaml.v3", "golang.org/x/tools/go/packages" -> "golang.org/x/tools").
 func importRoot(spec string) string {
 	parts := strings.Split(spec, "/")
 	if len(parts) >= 2 && strings.HasPrefix(parts[0], "@") {
 		return strings.Join(parts[:2], "/")
 	}
-	dots := 0
-	for i, p := range parts {
-		if strings.Contains(p, ".") {
-			dots++
-			if dots == 1 && i+1 < len(parts) && looksLikeScope(parts[i+1]) {
+	if len(parts) == 0 || !strings.Contains(parts[0], ".") {
+		return spec
+	}
+	switch parts[0] {
+	case "github.com", "gitlab.com", "bitbucket.org", "dev.azure.com", "codeberg.org", "sr.ht", "golang.org":
+		if len(parts) >= 3 {
+			// Keep /v2, /v3 major-version suffix as part of the module root.
+			if len(parts) >= 4 && len(parts[3]) >= 2 && parts[3][0] == 'v' && atoiDefault(parts[3][1:], 0) >= 2 {
+				return strings.Join(parts[:4], "/")
+			}
+			return strings.Join(parts[:3], "/")
+		}
+	case "gopkg.in":
+		if len(parts) >= 2 {
+			if strings.Contains(parts[1], ".") {
 				return strings.Join(parts[:2], "/")
 			}
-			return strings.Join(parts[:i+1], "/")
+			if len(parts) >= 3 {
+				return strings.Join(parts[:3], "/")
+			}
+		}
+	default:
+		// Generic host/owner/repo or vanity domain host/pkg.
+		if len(parts) >= 3 && looksLikeScope(parts[1]) {
+			return strings.Join(parts[:3], "/")
+		}
+		if len(parts) >= 2 {
+			return strings.Join(parts[:2], "/")
 		}
 	}
 	return spec

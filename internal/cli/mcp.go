@@ -301,6 +301,9 @@ func buildMCPToolArgv(name string, args map[string]any, defaultRoot string) ([]s
 		if argBool(args, "force", false) {
 			argv = append(argv, "--force")
 		}
+		if argBool(args, "fix_exports", false) {
+			argv = append(argv, "--fix-exports")
+		}
 		return appendCommonMCPFlags(argv, root, args), nil
 	case "goose_trace":
 		target := argString(args, "target", "")
@@ -313,6 +316,9 @@ func buildMCPToolArgv(name string, args map[string]any, defaultRoot string) ([]s
 		}
 		if tags := argString(args, "tags", ""); tags != "" {
 			argv = append(argv, "--tags", tags)
+		}
+		if argBool(args, "polyrepo", false) {
+			argv = append(argv, "--polyrepo")
 		}
 		return argv, nil
 	case "goose_explain":
@@ -333,6 +339,9 @@ func appendCommonMCPFlags(argv []string, root string, args map[string]any) []str
 	}
 	if argBool(args, "production", false) {
 		argv = append(argv, "--production")
+	}
+	if argBool(args, "polyrepo", false) {
+		argv = append(argv, "--polyrepo")
 	}
 	if cs := argString(args, "changed_since", ""); cs != "" {
 		argv = append(argv, "--changed-since", cs)
@@ -442,6 +451,7 @@ func mcpToolDefinitions() []mcpTool {
 	changedProp := map[string]any{"type": "string", "description": "Scope findings to files changed since this git ref (e.g. origin/main)."}
 	pprofProp := map[string]any{"type": "string", "description": "Optional Go CPU or memory pprof profile path to weight and escalate hot-path findings."}
 	tagsProp := map[string]any{"type": "string", "description": "Optional comma-separated Go build tags (e.g. integration,cgo)."}
+	polyrepoProp := map[string]any{"type": "boolean", "description": "Treat non-internal, non-cmd library packages as public API entry points alongside cmd/ main packages (hybrid polyrepo mode)."}
 	return []mcpTool{
 		{
 			Name:        "goose_check_all",
@@ -451,6 +461,7 @@ func mcpToolDefinitions() []mcpTool {
 				"properties": map[string]any{
 					"root":          rootProp,
 					"production":    prodProp,
+					"polyrepo":      polyrepoProp,
 					"changed_since": changedProp,
 					"pprof":         pprofProp,
 					"tags":          tagsProp,
@@ -466,6 +477,7 @@ func mcpToolDefinitions() []mcpTool {
 				"properties": map[string]any{
 					"root":                  rootProp,
 					"production":            prodProp,
+					"polyrepo":              polyrepoProp,
 					"include_entry_exports": map[string]any{"type": "boolean", "description": "Check exported symbols in main/entry packages."},
 					"changed_since":         changedProp,
 					"pprof":                 pprofProp,
@@ -495,6 +507,7 @@ func mcpToolDefinitions() []mcpTool {
 				"properties": map[string]any{
 					"root":             rootProp,
 					"production":       prodProp,
+					"polyrepo":         polyrepoProp,
 					"tags":             tagsProp,
 					"coverage_gaps":    map[string]any{"type": "boolean", "description": "Include untested-file and untested-export findings."},
 					"coverage_profile": map[string]any{"type": "string", "description": "Path to Go coverage profile for exact CRAP scores."},
@@ -523,10 +536,11 @@ func mcpToolDefinitions() []mcpTool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"root":  rootProp,
-					"tags":  tagsProp,
-					"base":  map[string]any{"type": "string", "description": "Base git ref (defaults to upstream or origin/main)."},
-					"brief": map[string]any{"type": "boolean", "description": "Advisory mode (always exits 0)."},
+					"root":     rootProp,
+					"polyrepo": polyrepoProp,
+					"tags":     tagsProp,
+					"base":     map[string]any{"type": "string", "description": "Base git ref (defaults to upstream or origin/main)."},
+					"brief":    map[string]any{"type": "boolean", "description": "Advisory mode (always exits 0)."},
 				},
 			},
 		},
@@ -536,10 +550,12 @@ func mcpToolDefinitions() []mcpTool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"root":    rootProp,
-					"tags":    tagsProp,
-					"dry_run": map[string]any{"type": "boolean", "description": "Preview changes without modifying files (defaults to true)."},
-					"force":   map[string]any{"type": "boolean", "description": "Allow fixing even when the git worktree has uncommitted changes."},
+					"root":        rootProp,
+					"polyrepo":    polyrepoProp,
+					"tags":        tagsProp,
+					"dry_run":     map[string]any{"type": "boolean", "description": "Preview changes without modifying files (defaults to true)."},
+					"force":       map[string]any{"type": "boolean", "description": "Allow fixing even when the git worktree has uncommitted changes."},
+					"fix_exports": map[string]any{"type": "boolean", "description": "Allow auto-removing exported symbols and files outside internal/ and main packages."},
 				},
 			},
 		},
@@ -550,9 +566,10 @@ func mcpToolDefinitions() []mcpTool {
 				"type":     "object",
 				"required": []string{"target"},
 				"properties": map[string]any{
-					"root":   rootProp,
-					"tags":   tagsProp,
-					"target": map[string]any{"type": "string", "description": "Symbol target in path/to/file.go:SymbolName format."},
+					"root":     rootProp,
+					"polyrepo": polyrepoProp,
+					"tags":     tagsProp,
+					"target":   map[string]any{"type": "string", "description": "Symbol target in path/to/file.go:SymbolName format."},
 				},
 			},
 		},

@@ -365,8 +365,20 @@ func Helper() {}
 		}
 	}
 
-	// Production analysis MUST report unused-test-dependency.
-	aProd := &Analysis{Proj: proj, Graph: g, Cfg: cfg, Opts: Options{Production: true}}
+	// Default production mode should NOT report unused-test-dependency (Go's go.mod has no devDependencies).
+	aProdDefault := &Analysis{Proj: proj, Graph: g, Cfg: cfg, Opts: Options{Production: true}}
+	resProdDefault := Run(aProdDefault)
+	for _, f := range resProdDefault.Findings {
+		if f.Kind == "unused-test-dependency" || f.Kind == "unused-dependency" {
+			t.Errorf("did not expect %s for test-only dep under default production mode, got: %+v", f.Kind, f)
+		}
+	}
+
+	// Opt-in production analysis MUST report unused-test-dependency when enabled.
+	cfgOpt := config.Defaults()
+	cfgOpt.Root = dir
+	cfgOpt.Rules["unused-test-dependencies"] = string(config.Warn)
+	aProd := &Analysis{Proj: proj, Graph: g, Cfg: cfgOpt, Opts: Options{Production: true}}
 	resProd := Run(aProd)
 	var found bool
 	for _, f := range resProd.Findings {
@@ -1002,6 +1014,7 @@ func main() {
 	cfg.Root = dir
 	cfg.Rules["feature-flags"] = string(config.Warn)
 	cfg.Rules["stale-feature-flags"] = string(config.Warn)
+	cfg.Rules["unused-test-dependencies"] = string(config.Warn)
 	cfg.Flags.Stale = []string{"legacy_*"}
 
 	runOnce := func(tests bool) *Result {

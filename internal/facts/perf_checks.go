@@ -20,10 +20,11 @@ type rwLockTracker struct {
 }
 
 type rwLockSite struct {
-	file   string
-	line   int
-	col    int
-	symbol string
+	file     string
+	line     int
+	col      int
+	symbol   string
+	exported bool
 }
 
 func (b *builder) initPerfTracker() {
@@ -39,15 +40,22 @@ func (b *builder) initPerfTracker() {
 // collectPerfIssues inspects one non-test file for data-structure and
 // algorithmic optimization issues using AST + go/types.
 func (b *builder) collectPerfIssues(e *loader.FileEntry, ff *FileFacts) {
-	if e == nil || e.Syntax == nil || ff == nil || e.InTest || e.Pkg.TypesInfo == nil {
+	if e == nil || e.Syntax == nil || ff == nil || e.Pkg.TypesInfo == nil {
 		return
 	}
 	b.initPerfTracker()
 	info := e.Pkg.TypesInfo
 	fset := b.ld.Fset
 
+	if e.InTest {
+		// Record RLock/TryRLock/RLocker calls from tests so test coverage of
+		// read-locking is respected, without flagging Lock-only test helpers.
+		b.recordRWMutexCalls(e.Syntax, info, fset, true)
+		return
+	}
+
 	// Track RWMutex method calls across the file for whole-program analysis.
-	b.recordRWMutexCalls(e.Syntax, info, fset)
+	b.recordRWMutexCalls(e.Syntax, info, fset, false)
 
 	for _, decl := range e.Syntax.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -76,15 +84,20 @@ func (b *builder) finalizePerfIssues() {
 		if ff == nil {
 			continue
 		}
+		var extra map[string]string
+		if site.exported {
+			extra = map[string]string{"exported_lock": "true"}
+		}
 		ff.GoIssues = append(ff.GoIssues, GoIssue{
 			Kind: "rwmutex-never-rlocked", Rule: "rwmutex-never-rlocked",
 			Symbol: site.symbol, Line: site.line, Col: site.col,
 			Message: fmt.Sprintf("sync.RWMutex %q is locked exclusively but RLock is never called; use sync.Mutex instead", site.symbol),
+			Extra:   extra,
 		})
 	}
 }
 
-func (b *builder) recordRWMutexCalls(file *ast.File, info *types.Info, fset *token.FileSet) {
+func (b *builder) recordRWMutexCalls(file *ast.File, info *types.Info, fset *token.FileSet, readsOnly bool) {
 	ast.Inspect(file, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -98,80 +111,101 @@ func (b *builder) recordRWMutexCalls(file *ast.File, info *types.Info, fset *tok
 		if method != "Lock" && method != "RLock" && method != "TryRLock" && method != "RLocker" {
 			return true
 		}
-		obj, symName := resolveRWMutexTarget(sel, info)
+		obj, symName, exportedLock := resolveRWMutexTarget(sel, info)
 		if obj == nil {
+			return true
+		}
+		// Never flag a sync.RWMutex owned by an external dependency package.
+		if obj.Pkg() == nil || !b.isProjectPkgPath(obj.Pkg().Path()) {
 			return true
 		}
 		if method == "RLock" || method == "TryRLock" || method == "RLocker" {
 			b.rwTracker.rlocked[obj] = true
 			return true
 		}
+		if readsOnly {
+			return true
+		}
 		if _, exists := b.rwTracker.locked[obj]; !exists {
 			pos := fset.Position(obj.Pos())
 			if pos.Filename == "" {
-				pos = fset.Position(sel.Pos())
+				return true
 			}
 			b.rwTracker.locked[obj] = rwLockSite{
-				file:   pos.Filename,
-				line:   pos.Line,
-				col:    pos.Column - 1,
-				symbol: symName,
+				file:     pos.Filename,
+				line:     pos.Line,
+				col:      pos.Column - 1,
+				symbol:   symName,
+				exported: exportedLock,
 			}
 		}
 		return true
 	})
 }
 
-// resolveRWMutexTarget returns the types.Object and display symbol for either a
-// direct sync.RWMutex variable/field (`mu.Lock()`, `s.mu.Lock()`) or a promoted
-// call on an embedded sync.RWMutex (`s.Lock()` where `type S struct { sync.RWMutex }`).
-func resolveRWMutexTarget(sel *ast.SelectorExpr, info *types.Info) (types.Object, string) {
+// resolveRWMutexTarget returns the types.Object, display symbol, and whether
+// external packages can acquire RLock on the mutex (exported package-level var,
+// exported field on an exported struct, or embedded sync.RWMutex on an exported
+// struct).
+func resolveRWMutexTarget(sel *ast.SelectorExpr, info *types.Info) (types.Object, string, bool) {
 	recvType := info.TypeOf(sel.X)
 	if isSyncRWMutexType(recvType) {
 		if obj := selectorTargetObj(sel.X, info); obj != nil {
-			return obj, obj.Name()
+			exported := obj.Exported()
+			if v, ok := obj.(*types.Var); ok && v.IsField() {
+				// Exported field is externally lockable only if its parent struct is exported.
+				if sx, ok := sel.X.(*ast.SelectorExpr); ok {
+					parentType := derefType(info.TypeOf(sx.X))
+					if named, ok := types.Unalias(parentType).(*types.Named); ok && named.Obj() != nil {
+						exported = exported && named.Obj().Exported()
+					}
+				}
+			}
+			return obj, obj.Name(), exported
 		}
-		return nil, ""
+		return nil, "", false
 	}
 	selection := info.Selections[sel]
 	if selection == nil || selection.Kind() != types.MethodVal {
-		return nil, ""
+		return nil, "", false
 	}
 	fn, ok := selection.Obj().(*types.Func)
 	if !ok {
-		return nil, ""
+		return nil, "", false
 	}
 	sig, ok := fn.Type().(*types.Signature)
 	if !ok || sig.Recv() == nil || !isSyncRWMutexType(sig.Recv().Type()) {
-		return nil, ""
+		return nil, "", false
 	}
 	idx := selection.Index()
 	if len(idx) < 2 {
-		return nil, ""
+		return nil, "", false
 	}
 	// Walk embedded field indices (all except the final method index) to find the embedded RWMutex field.
 	curType := derefType(recvType)
 	ownerName := ""
+	ownerExported := false
 	if named, ok := types.Unalias(curType).(*types.Named); ok && named.Obj() != nil {
 		ownerName = named.Obj().Name()
+		ownerExported = named.Obj().Exported()
 	}
 	var field *types.Var
 	for _, fi := range idx[:len(idx)-1] {
 		st, ok := types.Unalias(curType).Underlying().(*types.Struct)
 		if !ok || fi < 0 || fi >= st.NumFields() {
-			return nil, ""
+			return nil, "", false
 		}
 		field = st.Field(fi)
 		curType = derefType(field.Type())
 	}
 	if field == nil || !isSyncRWMutexType(field.Type()) {
-		return nil, ""
+		return nil, "", false
 	}
 	sym := field.Name()
 	if ownerName != "" {
 		sym = ownerName + "." + sym
 	}
-	return field, sym
+	return field, sym, ownerExported
 }
 
 func isSyncRWMutexType(t types.Type) bool {
@@ -291,8 +325,18 @@ func funcHasConcurrencyBound(body *ast.BlockStmt, info *types.Info) bool {
 			found = true
 		case *ast.CallExpr:
 			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-				if sel.Sel.Name == "SetLimit" || sel.Sel.Name == "Acquire" {
+				switch sel.Sel.Name {
+				case "SetLimit", "Acquire", "TryAcquire", "WithMaxGoroutines", "WaitN", "Allow", "Take", "Submit":
 					found = true
+				case "Wait":
+					// Exempt rate limiters / semaphores (`limiter.Wait(ctx)`), not bare `wg.Wait()`.
+					if recvT := info.TypeOf(sel.X); recvT != nil {
+						if named, ok := namedOf(recvT); ok && named.Obj() != nil && named.Obj().Pkg() != nil {
+							if named.Obj().Pkg().Path() != "sync" {
+								found = true
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1628,7 +1672,7 @@ func inspectLockIOCalls(node ast.Node, fnName string, ff *FileFacts, info *types
 			return true
 		}
 		pkgPath, name := resolveCalleePkgAndName(call, info)
-		if isBlockingIOCall(pkgPath, name) {
+		if isBlockingIOCall(call, info, pkgPath, name) {
 			pos := fset.Position(call.Pos())
 			ff.GoIssues = append(ff.GoIssues, GoIssue{
 				Kind: "lock-held-across-io", Rule: "lock-held-across-io",
@@ -1685,26 +1729,62 @@ func isSyncMutexOrRWMutex(t types.Type) bool {
 	return named.Obj().Name() == "Mutex" || named.Obj().Name() == "RWMutex"
 }
 
-func isBlockingIOCall(pkgPath, name string) bool {
+func calleeReceiverTypeName(call *ast.CallExpr, info *types.Info) string {
+	if call == nil || info == nil {
+		return ""
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return ""
+	}
+	fn, ok := info.Uses[sel.Sel].(*types.Func)
+	if !ok {
+		return ""
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return ""
+	}
+	if named, ok := namedOf(sig.Recv().Type()); ok && named.Obj() != nil {
+		return named.Obj().Name()
+	}
+	return ""
+}
+
+func isBlockingIOCall(call *ast.CallExpr, info *types.Info, pkgPath, name string) bool {
+	recv := calleeReceiverTypeName(call, info)
 	switch pkgPath {
 	case "net/http":
-		return name == "Get" || name == "Post" || name == "PostForm" || name == "Head" || name == "Do"
+		// Exclude pure in-memory map lookups such as http.Header.Get!
+		if recv != "" && recv != "Client" && recv != "Transport" && recv != "RoundTripper" {
+			return false
+		}
+		return name == "Get" || name == "Post" || name == "PostForm" || name == "Head" || name == "Do" || name == "RoundTrip"
 	case "database/sql":
+		if recv != "" && recv != "DB" && recv != "Tx" && recv != "Conn" && recv != "Stmt" {
+			return false
+		}
 		return name == "Query" || name == "QueryContext" || name == "QueryRow" || name == "QueryRowContext" || name == "Exec" || name == "ExecContext"
 	case "net":
+		if recv != "" && recv != "Dialer" {
+			return false
+		}
 		return name == "Dial" || name == "DialTimeout" || name == "DialContext"
 	case "os/exec":
+		if recv != "" && recv != "Cmd" {
+			return false
+		}
 		return name == "Run" || name == "Output" || name == "CombinedOutput"
 	case "os":
 		switch name {
 		case "ReadFile", "WriteFile", "Open", "OpenFile", "Create", "CreateTemp",
 			"Stat", "Lstat", "ReadDir", "Remove", "RemoveAll", "Mkdir", "MkdirAll", "Rename":
-			return true
+			return recv == "" || recv == "File" || recv == "Root"
 		}
 	case "io":
-		return name == "ReadAll" || name == "Copy" || name == "CopyN" || name == "CopyBuffer"
+		return recv == "" && (name == "ReadAll" || name == "Copy" || name == "CopyN" || name == "CopyBuffer")
 	case "time":
-		return name == "Sleep"
+		return recv == "" && name == "Sleep"
 	}
 	return false
 }

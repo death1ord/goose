@@ -78,7 +78,12 @@ func (g *Graph) EntryPackages(cfg *config.Config) []string {
 		}
 	}
 	addPatterns := func(patterns []string) {
+		var negs []string
 		for _, pattern := range patterns {
+			if strings.HasPrefix(pattern, "!") {
+				negs = append(negs, strings.TrimPrefix(pattern, "!"))
+				continue
+			}
 			for _, pkg := range g.Packages {
 				if pattern == pkg || config.MatchPath(pattern, pkg) {
 					roots[pkg] = true
@@ -88,6 +93,23 @@ func (g *Graph) EntryPackages(cfg *config.Config) []string {
 				for _, ff := range g.Pkg.Files {
 					if !ff.InTest && config.MatchPath(pattern, ff.Rel) {
 						roots[ff.PkgPath] = true
+					}
+				}
+			}
+		}
+		for _, neg := range negs {
+			for pkg := range roots {
+				if g.Pkg != nil && g.Pkg.EntryPkgs[pkg] {
+					continue
+				}
+				if neg == pkg || config.MatchPath(neg, pkg) {
+					delete(roots, pkg)
+				}
+			}
+			if g.Pkg != nil {
+				for _, ff := range g.Pkg.Files {
+					if !ff.InTest && !g.Pkg.EntryPkgs[ff.PkgPath] && config.MatchPath(neg, ff.Rel) {
+						delete(roots, ff.PkgPath)
 					}
 				}
 			}
@@ -103,11 +125,13 @@ func (g *Graph) EntryPackages(cfg *config.Config) []string {
 	return out
 }
 
-// LibraryModules maps each module (go.mod or go.work member) that has no main
-// package to its non-internal packages. Other modules import a library's API,
-// so these packages are entry roots unless publicPackages is set.
+// LibraryModules maps each module (go.mod or go.work member) that has no primary
+// main package (or runs with polyrepo mode enabled) to its non-internal public
+// packages. Auxiliary main packages under examples/, tools/, scripts/, or hack/
+// do not disable library detection. Other modules import a library's API, so
+// these packages are entry roots unless publicPackages is explicitly set.
 func (g *Graph) LibraryModules(cfg *config.Config) map[string][]string {
-	if len(cfg.PublicPackages) > 0 {
+	if cfg != nil && len(cfg.PublicPackages) > 0 {
 		return nil
 	}
 	mods := []string{g.Pkg.Module.Path}
@@ -127,8 +151,13 @@ func (g *Graph) LibraryModules(cfg *config.Config) map[string][]string {
 	}
 	hasMain := map[string]bool{}
 	for pkg := range g.Pkg.EntryPkgs {
-		hasMain[moduleOf(pkg)] = true
+		mod := moduleOf(pkg)
+		if mod != "" && isAuxiliaryMainPkg(mod, pkg) {
+			continue
+		}
+		hasMain[mod] = true
 	}
+	polyrepo := cfg != nil && cfg.Polyrepo
 	out := map[string][]string{}
 	seen := map[string]bool{}
 	for _, ff := range g.Pkg.Files {
@@ -137,11 +166,46 @@ func (g *Graph) LibraryModules(cfg *config.Config) map[string][]string {
 			continue
 		}
 		seen[pkg] = true
-		if mod := moduleOf(pkg); mod != "" && !hasMain[mod] {
+		mod := moduleOf(pkg)
+		if mod == "" {
+			continue
+		}
+		if !hasMain[mod] {
+			if ff.PkgName != "main" {
+				out[mod] = append(out[mod], pkg)
+			}
+		} else if polyrepo && ff.PkgName != "main" && !isCmdOrAuxiliaryPkg(mod, pkg) {
 			out[mod] = append(out[mod], pkg)
 		}
 	}
 	return out
+}
+
+func isAuxiliaryMainPkg(mod, pkg string) bool {
+	rel := strings.TrimPrefix(pkg, mod+"/")
+	if rel == pkg || rel == "" {
+		return false
+	}
+	seg := rel
+	if i := strings.IndexByte(seg, '/'); i >= 0 {
+		seg = seg[:i]
+	}
+	switch seg {
+	case "examples", "example", "_examples", "tools", "scripts", "hack":
+		return true
+	}
+	return false
+}
+
+func isCmdOrAuxiliaryPkg(mod, pkg string) bool {
+	if isAuxiliaryMainPkg(mod, pkg) {
+		return true
+	}
+	rel := strings.TrimPrefix(pkg, mod+"/")
+	if rel == pkg || rel == "" {
+		return false
+	}
+	return rel == "cmd" || strings.HasPrefix(rel, "cmd/")
 }
 
 // ReachablePackages returns the transitive import closure from the roots.

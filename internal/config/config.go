@@ -260,9 +260,10 @@ type Audit struct {
 	TypeAware        *bool  `json:"typeAware"`
 }
 
-// Fix configures fallow fix.
+// Fix configures goose fix.
 type Fix struct {
-	Catalog struct {
+	IncludeExports bool `json:"includeExports"`
+	Catalog        struct {
 		DeletePrecedingComments string `json:"deletePrecedingComments"`
 	} `json:"catalog"`
 }
@@ -394,6 +395,7 @@ type Config struct {
 	} `json:"unusedComponentProps"`
 	UsedClassMembers     []json.RawMessage    `json:"usedClassMembers"`
 	PublicPackages       []string             `json:"publicPackages"`
+	Polyrepo             bool                 `json:"polyrepo"`
 	DynamicallyLoaded    []string             `json:"dynamicallyLoaded"`
 	MarkupExtensions     []string             `json:"markupExtensions"`
 	Duplicates           Duplicates           `json:"duplicates"`
