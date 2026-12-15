@@ -622,13 +622,15 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 		if pos.Filename != e.Path {
 			continue
 		}
-		base := structOf(info.Types[expr].Type)
+		// Index() is a path through the receiver's struct, not the selected field's type.
+		base := structOf(sel.Recv())
 		if base == nil {
 			continue
 		}
 		idx := sel.Index()
-		for i := 0; i+1 < len(idx); i++ {
+		for i := 0; i+1 < len(idx) && base != nil && idx[i] < base.NumFields(); i++ {
 			fld := base.Field(idx[i])
+			base = structOf(fld.Type())
 			if key, ok := b.resolveObjKey(fld); ok {
 				b.recordUse(UseSite{
 					Key: key, File: pos.Filename, PkgPath: selfPkgPath, Line: pos.Line,
