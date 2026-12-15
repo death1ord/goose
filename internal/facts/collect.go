@@ -753,59 +753,41 @@ func (b *builder) resolve() {
 	b.creditDirectives()
 	b.creditInactiveBuildTagFiles()
 	b.creditInterfaces()
-	b.creditStdlibInterfaces()
+	b.creditLoadedInterfaces()
 	b.creditReflection()
 	b.creditEmbeddedFields()
 	b.markEntryPackages()
 }
 
-// stdInterfaces are well-known standard-library interfaces whose method sets
-// a project type can satisfy without any in-repo call site: json.Marshaler,
-// error, fmt.Stringer, io.Reader, sort.Interface, and friends. A live type
-// that implements one keeps those methods, exactly like fallow keeps a base-
-// class contract. Each entry is (package path, interface name).
-var stdInterfaces = []struct{ pkg, name string }{
-	{"encoding", "BinaryUnmarshaler"}, {"encoding", "BinaryMarshaler"},
-	{"encoding", "TextUnmarshaler"}, {"encoding", "TextMarshaler"},
-	{"encoding/json", "Marshaler"}, {"encoding/json", "Unmarshaler"},
-	{"encoding/xml", "Marshaler"}, {"encoding/xml", "Unmarshaler"},
-	{"encoding/gob", "GobEncoder"}, {"encoding/gob", "GobDecoder"},
-	{"fmt", "Stringer"}, {"fmt", "GoStringer"}, {"fmt", "Formatter"},
-	{"io", "Reader"}, {"io", "Writer"}, {"io", "Closer"}, {"io", "Seeker"},
-	{"io", "ReaderFrom"}, {"io", "WriterTo"}, {"io", "ReadWriteCloser"},
-	{"net/http", "Handler"}, {"net/http", "HandlerFunc"},
-	{"sort", "Interface"}, {"database/sql/driver", "Valuer"},
-	{"context", "Context"},
-}
-
-// creditStdlibInterfaces credits the methods a live project type uses to
-// satisfy a standard-library interface such as json.Marshaler or fmt.Stringer.
-// Dependency packages are not in ld.Pkgs; they hang off the Imports of each
-// loaded package, so the lookup walks that closure.
-func (b *builder) creditStdlibInterfaces() {
-	want := map[string]*types.Interface{}
-	for key, it := range resolveStdInterfaces(b.allTypesPackages(), b.ld.CompleteTypes) {
-		want[key] = it
-	}
-	if errObj := types.Universe.Lookup("error"); errObj != nil {
-		if it, ok := errObj.Type().Underlying().(*types.Interface); ok {
-			want["builtin.error"] = it
+// creditLoadedInterfaces credits the methods a live project type uses to
+// satisfy any named interface in the load (standard library, third-party
+// module, or project package and its test variant) or error. Code outside
+// the module calls these methods with no call site in the repo, for example
+// through http.Client.Transport, flag.FlagSet.Var, or a generated gRPC
+// registrar, so the interface need not be referenced in the project.
+func (b *builder) creditLoadedInterfaces() {
+	byFirst := b.interfacesByFirstMethod()
+	errIface := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+	byFirst["Error"] = append(byFirst["Error"], errIface)
+	instConcretes, _ := b.collectInstantiatedTypes()
+	checkedLen := map[Key]int{}
+	credited := map[Key]bool{}
+	recordMethod := func(mKey Key) {
+		if !credited[mKey] && b.proj.Entity(mKey) != nil {
+			credited[mKey] = true
+			b.recordUse(UseSite{Key: mKey, Kind: "iface", SelfPackage: true})
 		}
 	}
-	if len(want) == 0 {
-		return
-	}
-	instConcretes, _ := b.collectInstantiatedTypes()
-	for entry := range b.proj.Files {
-		ff := b.proj.File(entry)
-		pkg := b.typesPackage(ff.PkgPath)
-		if pkg == nil {
+	// Every loaded variant: types declared in _test.go files exist only in the
+	// test variant's scope, and test files may also attach methods to non-test types.
+	for _, pkg := range b.ld.Pkgs {
+		if pkg.Types == nil || !b.ld.IsProjectPkg(pkg) {
 			continue
 		}
-		scope := pkg.Scope()
+		scope := pkg.Types.Scope()
 		for _, name := range scope.Names() {
 			obj, ok := scope.Lookup(name).(*types.TypeName)
-			if !ok || obj.Pkg() != pkg {
+			if !ok || obj.Pkg() != pkg.Types {
 				continue
 			}
 			if _, isIface := obj.Type().Underlying().(*types.Interface); isIface {
@@ -819,23 +801,24 @@ func (b *builder) creditStdlibInterfaces() {
 			if len(b.proj.UsesOf(typeKey)) == 0 && !b.proj.InterfaceSatisfied[typeKey] {
 				continue
 			}
+			mset := types.NewMethodSet(types.NewPointer(obj.Type()))
+			if prev, ok := checkedLen[typeKey]; ok && prev >= mset.Len() {
+				continue
+			}
+			checkedLen[typeKey] = mset.Len()
 			candidates := append([]types.Type{obj.Type()}, instConcretes[typeKey]...)
-			for ifaceName, it := range want {
-				if !satisfiesAny(candidates, it) {
-					continue
-				}
-				for i := 0; i < it.NumMethods(); i++ {
-					mName := it.Method(i).Name()
-					mKey := MakeKey(KindMethod, obj.Pkg().Path(), obj.Name(), mName)
-					if b.proj.Entity(mKey) != nil {
-						b.recordUse(UseSite{Key: mKey, Kind: "iface", SelfPackage: true})
+			for m := 0; m < mset.Len(); m++ {
+				for _, it := range byFirst[mset.At(m).Obj().Name()] {
+					if !satisfiesAny(candidates, it) {
+						continue
 					}
-				}
-				if ifaceName == "builtin.error" {
-					for _, mName := range []string{"Unwrap", "Is", "As"} {
-						mKey := MakeKey(KindMethod, obj.Pkg().Path(), obj.Name(), mName)
-						if b.proj.Entity(mKey) != nil {
-							b.recordUse(UseSite{Key: mKey, Kind: "iface", SelfPackage: true})
+					for i := 0; i < it.NumMethods(); i++ {
+						mName := it.Method(i).Name()
+						recordMethod(MakeKey(KindMethod, obj.Pkg().Path(), obj.Name(), mName))
+					}
+					if it == errIface {
+						for _, mName := range []string{"Unwrap", "Is", "As"} {
+							recordMethod(MakeKey(KindMethod, obj.Pkg().Path(), obj.Name(), mName))
 						}
 					}
 				}
@@ -922,57 +905,54 @@ func (b *builder) collectInstantiatedTypes() (concretes map[Key][]types.Type, if
 	return concretes, ifaces
 }
 
-// resolveStdInterfaces finds each wanted well-known interface inside any of
-// the given loaded packages and keys it by "pkgpath.Name". complete fills in
-// a dependency that export data loaded only partially.
-func resolveStdInterfaces(pkgs []*packages.Package, complete func(*packages.Package) *types.Package) map[string]*types.Interface {
-	out := map[string]*types.Interface{}
-	seen := map[string]bool{}
+// interfacesByFirstMethod indexes every named interface in the loaded packages
+// and their import closure by its first method name. A type can only satisfy
+// an interface whose first method it has, so this keeps the scan cheap.
+// Dependency packages are not in ld.Pkgs; they hang off the Imports of each
+// loaded package, and indirect export-data dependencies are completed via
+// ld.CompleteTypes so interfaces like fmt.Stringer remain visible.
+func (b *builder) interfacesByFirstMethod() map[string][]*types.Interface {
+	out := map[string][]*types.Interface{}
+	seenPkg := map[*packages.Package]bool{}
+	seenTypes := map[*types.Package]bool{}
+	seenIface := map[*types.Interface]bool{}
 	var walk func(p *packages.Package)
 	walk = func(p *packages.Package) {
-		if p == nil || seen[p.PkgPath] {
+		if p == nil || seenPkg[p] {
 			return
 		}
-		seen[p.PkgPath] = true
-		for _, spec := range stdInterfaces {
-			if spec.pkg != p.PkgPath {
-				continue
-			}
-			tp := complete(p)
-			if tp == nil {
-				continue
-			}
-			obj := tp.Scope().Lookup(spec.name)
-			if obj == nil {
-				continue
-			}
-			if it, ok := obj.Type().Underlying().(*types.Interface); ok {
-				out[spec.pkg+"."+spec.name] = it
+		seenPkg[p] = true
+		isProj := b.ld.IsProjectPkg(p)
+		tp := p.Types
+		if !isProj {
+			tp = b.ld.CompleteTypes(p)
+		}
+		if tp != nil && !seenTypes[tp] {
+			seenTypes[tp] = true
+			scope := tp.Scope()
+			for _, name := range scope.Names() {
+				tn, ok := scope.Lookup(name).(*types.TypeName)
+				if !ok {
+					continue
+				}
+				if !isProj && !tn.Exported() {
+					continue
+				}
+				if it, ok := tn.Type().Underlying().(*types.Interface); ok && it.IsMethodSet() && it.NumMethods() > 0 && !seenIface[it] {
+					seenIface[it] = true
+					first := it.Method(0).Name()
+					out[first] = append(out[first], it)
+				}
 			}
 		}
 		for _, dep := range p.Imports {
 			walk(dep)
 		}
 	}
-	for _, p := range pkgs {
+	for _, p := range b.ld.Pkgs {
 		walk(p)
 	}
 	return out
-}
-
-// allTypesPackages returns the project root packages for the closure walk.
-func (b *builder) allTypesPackages() []*packages.Package {
-	return b.ld.Pkgs
-}
-
-// typesPackage returns the named types.Package for a project path.
-func (b *builder) typesPackage(pkgPath string) *types.Package {
-	for _, p := range b.ld.Pkgs {
-		if p.PkgPath == pkgPath {
-			return p.Types
-		}
-	}
-	return nil
 }
 
 // creditInterfaces keeps an interface and its contract alive when the
