@@ -59,13 +59,7 @@ func Build(root string, findings []*report.Finding) *Plan {
 		if f.Hidden {
 			continue
 		}
-		fixable := false
-		for _, a := range f.Actions {
-			if a.AutoFixable {
-				fixable = true
-			}
-		}
-		if !fixable {
+		if !autoFixable(f) {
 			p.Skipped++
 			continue
 		}
@@ -550,12 +544,22 @@ func removeRequires(src []byte, modules []string) ([]byte, bool) {
 	return out, true
 }
 
-// UnusedDeps returns the go.mod require entries among the findings.
+// autoFixable reports whether any of the finding's actions is auto-fixable.
+func autoFixable(f *report.Finding) bool {
+	for _, a := range f.Actions {
+		if a.AutoFixable {
+			return true
+		}
+	}
+	return false
+}
+
+// UnusedDeps returns the auto-fixable go.mod require entries among the findings.
 func UnusedDeps(findings []*report.Finding) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, f := range findings {
-		if f.Kind != "unused-dependency" || f.Hidden {
+		if f.Kind != "unused-dependency" || f.Hidden || !autoFixable(f) {
 			continue
 		}
 		pkg, _ := f.Extra["package_name"].(string)

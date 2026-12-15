@@ -34,6 +34,9 @@ func TestBuildClassifiesTargets(t *testing.T) {
 	if p.Skipped != 1 {
 		t.Errorf("skipped = %d, want 1", p.Skipped)
 	}
+	if len(p.ModTidy) != 0 {
+		t.Errorf("mod tidy = %v, want none (not auto-fixable)", p.ModTidy)
+	}
 	if len(p.Files) != 1 || filepath.Base(p.Files[0]) != "b.go" {
 		t.Errorf("files = %v, want [b.go]", p.Files)
 	}

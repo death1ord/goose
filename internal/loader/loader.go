@@ -26,8 +26,11 @@ type Module struct {
 	Path      string // module path from go.mod, empty in GOPATH mode
 	Dir       string // directory holding go.mod
 	GoVersion string
-	// Requires lists every required module path, used by dependency analysis.
+	// Requires lists every direct (non-indirect) required module path, used
+	// by dependency analysis.
 	Requires []string
+	// Replaces lists the module paths a replace directive redirects.
+	Replaces []string
 	// Vendor is true when a vendor/ directory shadows the module cache.
 	Vendor bool
 	// WorkFile is the resolved go.work file path, if workspace mode is active.
@@ -157,12 +160,9 @@ func parseGoModFile(dir, candidate string, data []byte) (Module, error) {
 			seen[req.Mod.Path] = true
 		}
 	}
+	// A replace only changes where a module comes from; it is not a requirement.
 	for _, rep := range f.Replace {
-		path := rep.New.Path
-		if path != "" && !strings.HasPrefix(path, ".") && !seen[path] {
-			m.Requires = append(m.Requires, path)
-			seen[path] = true
-		}
+		m.Replaces = append(m.Replaces, rep.Old.Path)
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "vendor")); statErr == nil {
 		m.Vendor = true

@@ -20,6 +20,7 @@ func moduleInfoFromLoader(m loader.Module) ModuleInfo {
 		Path:       m.Path,
 		Dir:        m.Dir,
 		Requires:   m.Requires,
+		Replaces:   m.Replaces,
 		Vendor:     m.Vendor,
 		WorkFile:   m.WorkFile,
 		Workspaces: m.Workspaces,
