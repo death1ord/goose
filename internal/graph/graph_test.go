@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"strings"
 	"testing"
 
 	"goose/internal/config"
@@ -166,5 +167,34 @@ func TestEntryPackagesMatchesFileRelPath(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("config entry file rel path should add cmd/app, got %v", entries)
+	}
+}
+
+// In a go.work workspace each module is judged on its own: the library
+// module's non-internal packages become roots, the application module keeps
+// main-only roots, and publicPackages turns the library default off.
+func TestEntryPackagesLibraryModulesInWorkspace(t *testing.T) {
+	p := project(map[string][]string{
+		"example.com/app":              {},
+		"example.com/app/orphan":       {},
+		"example.com/lib":              {},
+		"example.com/lib/strutil":      {},
+		"example.com/lib/internal/buf": {},
+	})
+	p.EntryPkgs["example.com/app"] = true
+	p.Module = facts.ModuleInfo{Path: "example.com/app", WorkspaceModules: []facts.ModuleInfo{
+		{Path: "example.com/app"}, {Path: "example.com/lib"},
+	}}
+	g := Build(p)
+	cfg := config.Defaults()
+	got := strings.Join(g.EntryPackages(cfg), " ")
+	if want := "example.com/app example.com/lib example.com/lib/strutil"; got != want {
+		t.Errorf("entry packages = %q, want %q", got, want)
+	}
+
+	cfg.PublicPackages = []string{"example.com/lib/strutil"}
+	got = strings.Join(g.EntryPackages(cfg), " ")
+	if want := "example.com/app example.com/lib/strutil"; got != want {
+		t.Errorf("with publicPackages set, entry packages = %q, want %q", got, want)
 	}
 }
