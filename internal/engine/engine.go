@@ -45,7 +45,7 @@ func LoadAndBuild(ctx context.Context, cfg *config.Config, tests bool) (*Context
 	var cacheDir, cacheKey string
 	if !cfg.NoCache {
 		cacheDir = resolveCacheDir(cfg)
-		if key, err := computeCacheKey(cfg.Root, tests, maxFileSizeMB); err == nil {
+		if key, err := computeCacheKey(cfg.Root, tests, maxFileSizeMB, cfg.BuildTags...); err == nil {
 			cacheKey = key
 			if ld, proj, ok := loadCachedSnapshot(cacheDir, cacheKey, cfg.Audit.CacheMaxAgeDays); ok {
 				g := graph.Build(proj)
@@ -56,7 +56,7 @@ func LoadAndBuild(ctx context.Context, cfg *config.Config, tests bool) (*Context
 			}
 		}
 	}
-	ld, err := loader.Load(ctx, loader.Options{Dir: cfg.Root, Tests: tests, MaxFileSizeMB: maxFileSizeMB})
+	ld, err := loader.Load(ctx, loader.Options{Dir: cfg.Root, Tests: tests, BuildTags: cfg.BuildTags, MaxFileSizeMB: maxFileSizeMB})
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func LoadAndBuild(ctx context.Context, cfg *config.Config, tests bool) (*Context
 // spawning go list or type-checking. Suitable for dupes, list,architecture,
 // and --no-type-aware runs.
 func LoadSyntaxAndBuild(ctx context.Context, cfg *config.Config, tests bool) (*Context, error) {
-	ld, err := loader.LoadSyntax(ctx, loader.Options{Dir: cfg.Root, Tests: tests, MaxFileSizeMB: cfg.MaxFileSize()})
+	ld, err := loader.LoadSyntax(ctx, loader.Options{Dir: cfg.Root, Tests: tests, BuildTags: cfg.BuildTags, MaxFileSizeMB: cfg.MaxFileSize()})
 	if err != nil {
 		return nil, err
 	}

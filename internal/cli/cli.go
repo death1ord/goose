@@ -197,6 +197,9 @@ func buildRunContext(ctx context.Context, f *Flags, syntaxOnly bool) (*engine.Co
 		v := f.MaxFileSizeMB
 		cfg.Analysis.MaxFileSizeMb = &v
 	}
+	if len(f.BuildTags) > 0 {
+		cfg.BuildTags = f.BuildTags
+	}
 	cfg.NoCache = f.NoCache
 	tests := !cfg.ProdFor("dead-code") || !f.Production
 	var ec *engine.Context

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -61,6 +62,7 @@ type Analysis struct {
 	compiled              bool
 	diskTestImportsOnce   bool
 	diskTestImports       map[string]bool
+	tidyImports           map[string]bool
 }
 
 // Result is the finding set of one dead-code run.
@@ -533,6 +535,16 @@ func (r *Result) runDependencies(a *Analysis) {
 					break
 				}
 			}
+			if !used {
+				// go mod tidy also keeps modules imported only from files the
+				// active build constraints exclude.
+				for ipath := range a.loadTidyImports() {
+					if ipath == req || strings.HasPrefix(ipath, req+"/") {
+						used = true
+						break
+					}
+				}
+			}
 			if used {
 				continue
 			}
@@ -646,6 +658,92 @@ func (a *Analysis) loadDiskTestImports() map[string]bool {
 		})
 	}
 	return a.diskTestImports
+}
+
+// loadTidyImports reads the imports of every module .go file the way go mod
+// tidy does: build constraints are ignored except //go:build ignore, and
+// nested modules are skipped. Under --production test files stay out, as
+// they do from the loaded files.
+func (a *Analysis) loadTidyImports() map[string]bool {
+	if a.tidyImports != nil {
+		return a.tidyImports
+	}
+	a.tidyImports = map[string]bool{}
+	fset := token.NewFileSet()
+	for _, root := range append([]string{a.Proj.Module.Dir}, a.Proj.Module.Workspaces...) {
+		if root == "" {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || path == root {
+				return nil
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if name == "vendor" || name == "testdata" || name == "node_modules" ||
+					strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+					return filepath.SkipDir
+				}
+				if _, serr := os.Stat(filepath.Join(path, "go.mod")); serr == nil {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") ||
+				(a.Opts.Production && strings.HasSuffix(name, "_test.go")) {
+				return nil
+			}
+			f, perr := parser.ParseFile(fset, path, nil, parser.ImportsOnly|parser.ParseComments)
+			if perr != nil || f == nil || buildIgnored(f) {
+				return nil
+			}
+			for _, imp := range f.Imports {
+				if p, uerr := strconv.Unquote(imp.Path.Value); uerr == nil && p != "" {
+					a.tidyImports[p] = true
+				}
+			}
+			return nil
+		})
+	}
+	return a.tidyImports
+}
+
+// buildIgnored reports whether a file's build constraints require the "ignore"
+// tag, which go mod tidy never satisfies.
+func buildIgnored(f *ast.File) bool {
+	sawPlusBuildIgnored := false
+	for _, cg := range f.Comments {
+		if cg.Pos() > f.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if constraint.IsGoBuild(c.Text) {
+				x, err := constraint.Parse(c.Text)
+				return err == nil && exprRequiresIgnore(x)
+			}
+			if constraint.IsPlusBuild(c.Text) {
+				if x, err := constraint.Parse(c.Text); err == nil && exprRequiresIgnore(x) {
+					sawPlusBuildIgnored = true
+				}
+			}
+		}
+	}
+	return sawPlusBuildIgnored
+}
+
+func exprRequiresIgnore(x constraint.Expr) bool {
+	switch e := x.(type) {
+	case *constraint.TagExpr:
+		return e.Tag == "ignore"
+	case *constraint.AndExpr:
+		return exprRequiresIgnore(e.X) || exprRequiresIgnore(e.Y)
+	case *constraint.OrExpr:
+		return exprRequiresIgnore(e.X) && exprRequiresIgnore(e.Y)
+	case *constraint.NotExpr:
+		return false
+	default:
+		return false
+	}
 }
 
 func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string, mods []facts.ModuleInfo) {
