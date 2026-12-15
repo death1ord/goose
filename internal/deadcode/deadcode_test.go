@@ -503,6 +503,68 @@ func main() {}
 	}
 }
 
+func TestTagExcludedImportsKeepDependencies(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": `module testmod
+
+go 1.24
+
+require (
+	example.com/assert v0.0.0
+	example.com/gen v0.0.0
+)
+
+replace example.com/assert => ./assert
+
+replace example.com/gen => ./gen
+`,
+		"main.go": "package main\n\nfunc main() {}\n",
+		// Excluded by default tags; go mod tidy still keeps its import.
+		"integration_test.go": `//go:build integration
+
+package main
+
+import (
+	"testing"
+
+	"example.com/assert"
+)
+
+func TestIntegration(t *testing.T) { assert.True(true) }
+`,
+		// go mod tidy ignores //go:build ignore files.
+		"tool.go":          "//go:build ignore\n\npackage main\n\nimport _ \"example.com/gen\"\n",
+		"assert/go.mod":    "module example.com/assert\n\ngo 1.24\n",
+		"assert/assert.go": "package assert\n\nfunc True(b bool) bool { return b }\n",
+		"gen/go.mod":       "module example.com/gen\n\ngo 1.24\n",
+		"gen/gen.go":       "package gen\n",
+		// A nested module's imports are its own, not the root's.
+		"gen/gen_test.go": "package gen_test\n\nimport _ \"example.com/gen\"\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	doc, _ := runAnalysis(t, dir)
+	unused := map[string]bool{}
+	for _, f := range doc.Findings {
+		if f.Kind == "unused-dependency" {
+			unused[f.Extra["package_name"].(string)] = true
+		}
+	}
+	if unused["example.com/assert"] {
+		t.Errorf("dependency imported only from a build-tagged file reported unused")
+	}
+	if !unused["example.com/gen"] {
+		t.Errorf("dependency imported only from //go:build ignore or a nested module not reported unused: %v", unused)
+	}
+}
+
 func TestTransitiveCallGraphDeadCycles(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")
