@@ -54,7 +54,7 @@ goose mcp                  # start MCP server over stdio for AI agents
 | `architecture` | Import cycles (`--cycles`), boundary zone violations from presets or configured zones (`--boundaries`), and rule-pack policy violations (`--policy`). No selector reports all three. |
 | `audit` | The changed-file gate: dead-code + complexity + duplication over files changed since a base, with introduced-vs-inherited attribution and a pass/warn/fail verdict. |
 | `review` | Advisory `audit --brief`: same report, gates unenforced, always exits 0. Pairs with `--format review-github`/`review-gitlab` envelopes for PR automation. |
-| `fix` | Auto-removes dead files, symbols, stale suppressions, and unused `go.mod` requires. Re-verifies the build and rolls every edit back if it stops compiling. |
+| `fix` | Auto-removes dead files, symbols, stale suppressions, and unused `go.mod` requires. Re-verifies that the module and its tests compile, and rolls back the edits that break them. |
 | `list` | Read-only inventory: files, entry points, architecture zones, suppression markers. |
 | `all` (`--all`) | Runs all four engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. |
 | `mcp` | Starts a JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio (`goose_check_all`, `goose_dead_code`, `goose_health`, `goose_dupes`, `goose_architecture`, `goose_audit`, `goose_fix`, `goose_trace`, `goose_explain`). See `skills/goose/SKILL.md` for agent remediation guidance. |

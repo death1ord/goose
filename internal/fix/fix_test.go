@@ -134,6 +134,105 @@ func keep() int { return 1 }
 	if string(after) != main {
 		t.Errorf("file not restored:\n%s", after)
 	}
+	if !containsStr(res.BuildErr, "undefined: keep") {
+		t.Errorf("build error should keep the compiler output, got:\n%s", res.BuildErr)
+	}
+}
+
+func TestApplyRollsBackEditThatBreaksTests(t *testing.T) {
+	dir := t.TempDir()
+	// helper is used only by the test, so go build alone passes without it.
+	lib := "package lib\n\nfunc helper() int { return 1 }\n"
+	file := filepath.Join(dir, "lib.go")
+	os.WriteFile(file, []byte(lib), 0o644)
+	os.WriteFile(filepath.Join(dir, "lib_test.go"), []byte("package lib\n\nimport \"testing\"\n\nfunc TestHelper(t *testing.T) { _ = helper() }\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fixtest\n\ngo 1.24\n"), 0o644)
+
+	plan := Build(dir, []*report.Finding{{
+		Kind: "unused-unexported", Path: "lib.go", Line: 3,
+		Extra:   map[string]any{"symbol": "helper"},
+		Actions: []report.Action{{Type: "remove-dead-code", AutoFixable: true}},
+	}})
+	res := plan.Apply(dir)
+	if res.BuildOK || !res.RolledBack {
+		t.Fatalf("expected the test build to fail and roll back, got buildOK=%v rolledBack=%v", res.BuildOK, res.RolledBack)
+	}
+	if after, _ := os.ReadFile(file); string(after) != lib {
+		t.Errorf("file not restored:\n%s", after)
+	}
+	if !containsStr(res.BuildErr, "undefined: helper") {
+		t.Errorf("build error should name the test compile failure, got:\n%s", res.BuildErr)
+	}
+}
+
+func TestApplyKeepsEditsThatStillBuild(t *testing.T) {
+	dir := t.TempDir()
+	mainSrc := "package main\n\nfunc main() { println(keep()) }\n"
+	keepSrc := "package main\n\nfunc keep() int { return 1 }\n"
+	deadSrc := "package main\n\nfunc live() {}\n\nfunc dead() {}\n"
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o644)
+	os.WriteFile(filepath.Join(dir, "keep.go"), []byte(keepSrc), 0o644)
+	os.WriteFile(filepath.Join(dir, "dead.go"), []byte(deadSrc), 0o644)
+	os.WriteFile(filepath.Join(dir, "main_test.go"), []byte("package main\n\nimport \"testing\"\n\nfunc TestLive(t *testing.T) { live() }\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fixkeep\n\ngo 1.24\n"), 0o644)
+
+	// dead() is really unused; keep() is a false positive that breaks the build.
+	plan := Build(dir, []*report.Finding{
+		{Kind: "unused-unexported", Path: "dead.go", Line: 5,
+			Extra:   map[string]any{"symbol": "dead"},
+			Actions: []report.Action{{Type: "remove-dead-code", AutoFixable: true}}},
+		{Kind: "unused-unexported", Path: "keep.go", Line: 3,
+			Extra:   map[string]any{"symbol": "keep"},
+			Actions: []report.Action{{Type: "remove-dead-code", AutoFixable: true}}},
+	})
+	res := plan.Apply(dir)
+	if !res.BuildOK || res.RolledBack {
+		t.Fatalf("expected the good edit to be kept, got buildOK=%v rolledBack=%v err=%s", res.BuildOK, res.RolledBack, res.BuildErr)
+	}
+	if len(res.Reverted) != 1 || filepath.Base(res.Reverted[0]) != "keep.go" {
+		t.Errorf("reverted = %v, want [keep.go]", res.Reverted)
+	}
+	if res.AutoFixes != 1 || res.Edits != 1 || len(res.Targets) != 1 {
+		t.Errorf("expected remaining applied plan counts to exclude reverted keep.go, got autoFixes=%d edits=%d targets=%d",
+			res.AutoFixes, res.Edits, len(res.Targets))
+	}
+	if !containsStr(res.BuildErr, "undefined: keep") {
+		t.Errorf("build error should explain the rollback, got:\n%s", res.BuildErr)
+	}
+	if after, _ := os.ReadFile(filepath.Join(dir, "keep.go")); string(after) != keepSrc {
+		t.Errorf("keep.go not restored:\n%s", after)
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, "dead.go"))
+	if containsStr(string(after), "dead()") || !containsStr(string(after), "live()") {
+		t.Errorf("dead() should be gone and live() kept:\n%s", after)
+	}
+}
+
+func TestApplyForwardsBuildTagsToVerification(t *testing.T) {
+	dir := t.TempDir()
+	lib := "package lib\n\nfunc helper() int { return 1 }\n"
+	taggedTest := "//go:build integration\n\npackage lib\n\nimport \"testing\"\n\nfunc TestTagged(t *testing.T) { _ = helper() }\n"
+	file := filepath.Join(dir, "lib.go")
+	os.WriteFile(file, []byte(lib), 0o644)
+	os.WriteFile(filepath.Join(dir, "lib_integration_test.go"), []byte(taggedTest), 0o644)
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fixtags\n\ngo 1.24\n"), 0o644)
+
+	plan := Build(dir, []*report.Finding{{
+		Kind: "unused-unexported", Path: "lib.go", Line: 3,
+		Extra:   map[string]any{"symbol": "helper"},
+		Actions: []report.Action{{Type: "remove-dead-code", AutoFixable: true}},
+	}})
+	plan.BuildTags = []string{"integration"}
+	res := plan.Apply(dir)
+	if res.BuildOK || !res.RolledBack {
+		t.Fatalf("expected build-tagged test failure to trigger rollback, got buildOK=%v rolledBack=%v", res.BuildOK, res.RolledBack)
+	}
+	if after, _ := os.ReadFile(file); string(after) != lib {
+		t.Errorf("file not restored:\n%s", after)
+	}
+	if !containsStr(res.BuildErr, "undefined: helper") {
+		t.Errorf("build error should name tagged test failure, got:\n%s", res.BuildErr)
+	}
 }
 
 func containsStr(s, sub string) bool {

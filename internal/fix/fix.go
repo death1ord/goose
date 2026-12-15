@@ -1,10 +1,11 @@
 // Package fix removes auto-fixable findings — dead files, dead symbols,
 // stale suppressions, and unused dependencies — the way `fallow fix` does:
-// it rewrites sources, then verifies the module still builds and rolls every
-// edit back if it does not.
+// it rewrites sources, then verifies the module and its tests still build and
+// rolls back the edits that break them.
 package fix
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -32,7 +33,8 @@ type Target struct {
 
 // Plan is the outcome of a dry run: every planned edit, grouped and counted.
 type Plan struct {
-	Root      string // module root, so renderers can print relative paths
+	Root      string   // module root, so renderers can print relative paths
+	BuildTags []string // build tags forwarded to go build / go list during verification
 	Targets   []Target
 	Files     []string // absolute file paths that would be deleted
 	ModTidy   []string // go.mod require entries to drop
@@ -48,6 +50,7 @@ type Result struct {
 	BuildOK    bool
 	BuildErr   string
 	RolledBack bool
+	Reverted   []string // files whose edits broke the build and were rolled back while the rest were kept
 }
 
 // Build builds a plan from a set of visible findings. root is the module
@@ -113,16 +116,24 @@ func Build(root string, findings []*report.Finding) *Plan {
 }
 
 // Apply executes the plan: rewrites edited files, drops deleted files, then
-// builds the module and rolls back on failure.
+// builds the module and its tests. When that fails it rolls back only the
+// files whose edits break the build, or everything when the module does not
+// build without the edits either.
 func (p *Plan) Apply(root string) *Result {
 	res := &Result{Plan: *p, Applied: true}
-	orig := map[string][]byte{}
-	backups := map[string][]byte{} // deleted files' contents, to restore
+	var changes []change
+	deleting := map[string]bool{}
+	for _, file := range p.Files {
+		deleting[file] = true
+	}
 
-	// 1. Symbol and suppression edits, grouped per file.
+	// 1. Symbol and suppression edits, grouped per file. A file that is
+	// deleted whole needs no edits.
 	byFile := map[string][]Target{}
 	for _, t := range p.Targets {
-		byFile[t.File] = append(byFile[t.File], t)
+		if !deleting[t.File] {
+			byFile[t.File] = append(byFile[t.File], t)
+		}
 	}
 	var files []string
 	for f := range byFile {
@@ -133,73 +144,167 @@ func (p *Plan) Apply(root string) *Result {
 		before, err := os.ReadFile(file)
 		if err != nil {
 			res.BuildErr = fmt.Sprintf("cannot read %s: %v", file, err)
-			res.rollback(root, orig, backups)
+			res.rollback(nil)
 			return res
 		}
-		orig[file] = before
 		after := applyTargets(file, before, byFile[file])
-		if string(after) == string(before) {
+		if string(after) != string(before) {
+			changes = append(changes, change{file: file, before: before, after: after})
+		}
+	}
+
+	// 2. Whole-file deletions, with contents captured for rollback.
+	for _, file := range p.Files {
+		data, err := os.ReadFile(file)
+		if os.IsNotExist(err) {
 			continue
 		}
-		if err := os.WriteFile(file, after, 0o644); err != nil {
-			res.BuildErr = fmt.Sprintf("cannot write %s: %v", file, err)
-			res.rollback(root, orig, backups)
+		if err != nil {
+			res.BuildErr = fmt.Sprintf("cannot read %s: %v", file, err)
+			res.rollback(nil)
 			return res
 		}
+		changes = append(changes, change{file: file, before: data, del: true})
 	}
 
-	// 2. Whole-file deletions, after capturing contents for rollback.
-	for _, file := range p.Files {
-		if data, err := os.ReadFile(file); err == nil {
-			backups[file] = data
-		}
-		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-			res.BuildErr = fmt.Sprintf("cannot delete %s: %v", file, err)
-			res.rollback(root, orig, backups)
-			return res
-		}
-	}
-
-	// 2b. go.mod require removals, captured for rollback.
+	// 2b. go.mod require removals.
 	if len(p.ModTidy) > 0 {
 		modPath := filepath.Join(root, "go.mod")
-		before, err := os.ReadFile(modPath)
-		if err == nil {
-			after, ok := removeRequires(before, p.ModTidy)
-			if ok && string(after) != string(before) {
-				orig[modPath] = before
-				if err := os.WriteFile(modPath, after, 0o644); err != nil {
-					res.BuildErr = fmt.Sprintf("cannot write go.mod: %v", err)
-					res.rollback(root, orig, backups)
-					return res
-				}
+		if before, err := os.ReadFile(modPath); err == nil {
+			if after, ok := removeRequires(before, p.ModTidy); ok && string(after) != string(before) {
+				changes = append(changes, change{file: modPath, before: before, after: after})
 			}
 		}
 	}
 
-	// 3. Verify the module still builds; roll back everything if not.
-	if code, combined, err := buildModule(root); err != nil || code != 0 {
-		res.BuildOK = false
-		res.BuildErr = strings.TrimSpace(combined)
-		if err != nil {
-			res.BuildErr = err.Error()
-		}
-		res.rollback(root, orig, backups)
+	// 3. Apply everything and verify the module and its tests still build.
+	err := try(root, p.BuildTags, changes)
+	if err == nil {
+		res.BuildOK = true
 		return res
 	}
-	res.BuildOK = true
+	res.BuildErr = err.Error()
+
+	// 4. One bad edit should not cost the others: when the module builds
+	// without the edits, bisect them and roll back only the files that fail.
+	if len(changes) > 1 && try(root, p.BuildTags, nil) == nil {
+		res.BuildErr = ""
+		res.bisect(root, p.BuildTags, changes, err)
+		if len(res.Reverted) < len(changes) {
+			res.pruneReverted(root)
+			res.BuildOK = true
+			return res
+		}
+		res.Reverted = nil
+	}
+	res.rollback(changes)
 	return res
 }
 
-// rollback restores every touched file and recreates deleted ones.
-func (r *Result) rollback(root string, orig, backups map[string][]byte) {
-	for file, data := range backups {
-		_ = os.MkdirAll(filepath.Dir(file), 0o755)
-		_ = os.WriteFile(file, data, 0o644)
+// change is one file's edit or deletion; edits are kept or rolled back per file.
+type change struct {
+	file   string
+	before []byte // original contents, restored on rollback
+	after  []byte // edited contents, unless del
+	del    bool
+}
+
+// apply writes the edited file or deletes it.
+func (c change) apply() error {
+	if !c.del {
+		if err := os.WriteFile(c.file, c.after, 0o644); err != nil {
+			return fmt.Errorf("cannot write %s: %v", c.file, err)
+		}
+		return nil
 	}
-	for file, data := range orig {
-		_ = os.WriteFile(file, data, 0o644)
+	if err := os.Remove(c.file); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("cannot delete %s: %v", c.file, err)
 	}
+	return nil
+}
+
+// restore rewrites every changed file and recreates deleted ones.
+func restore(changes []change) {
+	for _, c := range changes {
+		_ = os.MkdirAll(filepath.Dir(c.file), 0o755)
+		_ = os.WriteFile(c.file, c.before, 0o644)
+	}
+}
+
+// try applies changes on top of the edits kept so far and verifies the build.
+// On failure it restores them and returns the write or compiler error.
+func try(root string, buildTags []string, changes []change) error {
+	for _, c := range changes {
+		if err := c.apply(); err != nil {
+			restore(changes)
+			return err
+		}
+	}
+	if err := buildModule(root, buildTags); err != nil {
+		restore(changes)
+		return err
+	}
+	return nil
+}
+
+// bisect takes rolled-back changes that failed the build with err, keeps each
+// half that builds on top of the edits kept so far, and recurses into a half
+// that fails until it reaches the single files that break the build.
+func (r *Result) bisect(root string, buildTags []string, changes []change, err error) {
+	if len(changes) == 1 {
+		r.Reverted = append(r.Reverted, changes[0].file)
+		if r.BuildErr != "" {
+			r.BuildErr += "\n"
+		}
+		r.BuildErr += headLines(err.Error(), 12)
+		return
+	}
+	mid := len(changes) / 2
+	if lerr := try(root, buildTags, changes[:mid]); lerr != nil {
+		r.bisect(root, buildTags, changes[:mid], lerr)
+		if err = try(root, buildTags, changes[mid:]); err == nil {
+			return
+		}
+	}
+	// The right half fails: as just tried, or with err when the left half built.
+	r.bisect(root, buildTags, changes[mid:], err)
+}
+
+// pruneReverted updates Plan's lists and summary counts after bisect rolls back
+// a subset of files so callers see only the edits that remained applied.
+func (r *Result) pruneReverted(root string) {
+	reverted := make(map[string]bool, len(r.Reverted))
+	for _, f := range r.Reverted {
+		reverted[f] = true
+	}
+	var keptTargets []Target
+	editedFiles := map[string]bool{}
+	for _, t := range r.Targets {
+		if !reverted[t.File] {
+			keptTargets = append(keptTargets, t)
+			editedFiles[t.File] = true
+		}
+	}
+	r.Targets = keptTargets
+	var keptFiles []string
+	for _, f := range r.Files {
+		if !reverted[f] {
+			keptFiles = append(keptFiles, f)
+		}
+	}
+	r.Files = keptFiles
+	if reverted[filepath.Join(root, "go.mod")] {
+		r.ModTidy = nil
+	} else if len(r.ModTidy) > 0 {
+		editedFiles[filepath.Join(root, "go.mod")] = true
+	}
+	r.Edits = len(editedFiles)
+	r.AutoFixes = len(r.Targets) + len(r.Files) + len(r.ModTidy)
+}
+
+// rollback restores every changed file and recreates deleted ones.
+func (r *Result) rollback(changes []change) {
+	restore(changes)
 	r.RolledBack = true
 	if r.BuildErr != "" {
 		r.BuildErr = "build failed; all changes rolled back. First errors:\n" + headLines(r.BuildErr, 12)
@@ -462,29 +567,38 @@ func collapseBlanks(lines []string) []string {
 }
 
 // buildModule runs go build in the module root (or across all go.work member
-// modules when running in a rootless go.work workspace).
-func buildModule(root string) (int, string, error) {
-	args := []string{"build"}
+// modules when running in a rootless go.work workspace), then compiles the
+// tests with go list -test -export, which neither runs them (as go test runs
+// TestMain) nor fails on vet findings (as go vet does). The error carries the
+// compiler output.
+func buildModule(root string, buildTags []string) error {
+	pats := []string{"./..."}
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
 		if workArgs := workspaceBuildPatterns(root); len(workArgs) > 0 {
-			args = append(args, workArgs...)
-		} else {
-			args = append(args, "./...")
+			pats = workArgs
 		}
-	} else {
-		args = append(args, "./...")
 	}
-	cmd := exec.Command("go", args...)
-	cmd.Dir = root
-	var buf strings.Builder
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	code := 0
-	if ee, ok := err.(*exec.ExitError); ok {
-		code = ee.ExitCode()
+	var tagArgs []string
+	if len(buildTags) > 0 {
+		tagArgs = []string{"-tags", strings.Join(buildTags, ",")}
 	}
-	return code, buf.String(), err
+	for _, base := range [][]string{{"build"}, {"list", "-test", "-export"}} {
+		args := make([]string, 0, len(base)+len(tagArgs)+len(pats))
+		args = append(args, base...)
+		args = append(args, tagArgs...)
+		args = append(args, pats...)
+		cmd := exec.Command("go", args...)
+		cmd.Dir = root
+		var buf strings.Builder
+		cmd.Stderr = &buf // go list prints package paths on stdout; errors go to stderr
+		if err := cmd.Run(); err != nil {
+			if out := strings.TrimSpace(buf.String()); out != "" {
+				return errors.New(out)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func workspaceBuildPatterns(root string) []string {
