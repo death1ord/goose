@@ -155,7 +155,7 @@ func (d *Doc) Human(colors bool) string {
 	}
 	if len(d.Diagnostics) > 0 {
 		for _, dg := range d.Diagnostics {
-			if strings.Contains(dg.Kind, "unmatched") || strings.Contains(dg.Kind, "redundant") || strings.Contains(dg.Kind, "ineffective") || strings.Contains(dg.Kind, "never-analyzed") {
+			if strings.Contains(dg.Kind, "unmatched") || strings.Contains(dg.Kind, "redundant") || strings.Contains(dg.Kind, "ineffective") || strings.Contains(dg.Kind, "never-analyzed") || dg.Kind == "library-module" {
 				fmt.Fprintf(&b, "\nNote: %s (%s)\n", dg.Message, dg.Path)
 			}
 		}
