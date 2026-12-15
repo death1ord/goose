@@ -515,6 +515,10 @@ func (r *Result) runDependencies(a *Analysis) {
 	}
 	for _, mod := range mods {
 		goModRel := relGoModPath(rootDir, mod.Dir)
+		replaced := map[string]bool{}
+		for _, p := range mod.Replaces {
+			replaced[p] = true
+		}
 		for _, req := range mod.Requires {
 			if a.IgnoreDependency(req) {
 				continue
@@ -556,7 +560,9 @@ func (r *Result) runDependencies(a *Analysis) {
 				Actions: []report.Action{{
 					Type:        "remove-dependency",
 					Description: "Drop the require entry, or run go mod tidy.",
-					AutoFixable: goModRel == "go.mod",
+					// Dropping a replaced module also drops its replace, which can
+					// un-pin a version other modules still resolve through it.
+					AutoFixable: goModRel == "go.mod" && !replaced[req],
 					Extra:       map[string]any{"package": req},
 				}},
 			}
