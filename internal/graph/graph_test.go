@@ -100,12 +100,33 @@ func TestReachableFromEntry(t *testing.T) {
 	p.EntryPkgs["main"] = true
 	cfg := config.Defaults()
 	g := Build(p)
-	got := g.ReachablePackages(cfg)
+	got := g.ReachablePackages(cfg, false)
 	if !got["main"] || !got["api"] || !got["store"] {
 		t.Errorf("reachable missing nodes: %v", got)
 	}
 	if got["dead"] {
 		t.Error("dead must not be reachable")
+	}
+}
+
+func TestReachableFromTestedPackages(t *testing.T) {
+	p := project(map[string][]string{
+		"main":     {},
+		"e2e":      {},
+		"fixtures": {},
+	})
+	p.EntryPkgs["main"] = true
+	p.Files["/abs/e2e/x_test.go"] = &facts.FileFacts{
+		Path: "/abs/e2e/x_test.go", Rel: "e2e/x_test.go", PkgPath: "e2e", InTest: true,
+		Imports: []facts.ImportInfo{{Path: "fixtures"}},
+	}
+	cfg := config.Defaults()
+	g := Build(p)
+	if got := g.ReachablePackages(cfg, false); got["e2e"] || got["fixtures"] {
+		t.Errorf("without tests, e2e and fixtures must stay unreachable: %v", got)
+	}
+	if got := g.ReachablePackages(cfg, true); !got["e2e"] || !got["fixtures"] {
+		t.Errorf("with tests, a package with _test.go files is a root: %v", got)
 	}
 }
 
