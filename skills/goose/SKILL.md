@@ -82,7 +82,7 @@ Do **not** manually delete dozens of unused declarations by hand when `auto_fixa
 goose fix --dry-run
 goose fix --yes          # requires clean git worktree; pass --force if dirty
 ```
-`goose fix --yes` automatically runs `go build ./...` after applying edits and rolls back every edit if compilation fails.
+`goose fix --yes` automatically runs `go build ./...` and compiles the tests (`go list -test -export ./...`) after applying edits, then rolls back the edits to any file that breaks compilation and keeps the rest.
 
 ### Step 4: Fix Semantic Go Correctness, Concurrency, Leak, and Security Issues
 These findings require targeted code edits (opt-in rules can be enabled in `.gooserc.json`):
