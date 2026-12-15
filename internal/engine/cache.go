@@ -27,7 +27,7 @@ import (
 	"goose/internal/version"
 )
 
-const cacheSchemaVersion = "goose-facts-cache-v11"
+const cacheSchemaVersion = "goose-facts-cache-v12"
 
 var (
 	binFpOnce sync.Once
@@ -620,6 +620,7 @@ func loadCachedSnapshot(cacheDir, key string, maxAgeDays *int) (*loader.Loaded, 
 			Path:       snap.Module.Path,
 			Dir:        snap.Module.Dir,
 			Requires:   snap.Module.Requires,
+			Replaces:   snap.Module.Replaces,
 			Vendor:     snap.Module.Vendor,
 			WorkFile:   snap.Module.WorkFile,
 			Workspaces: snap.Module.Workspaces,
