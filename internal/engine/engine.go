@@ -6,6 +6,7 @@ package engine
 import (
 	"context"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -56,14 +57,17 @@ func LoadAndBuild(ctx context.Context, cfg *config.Config, tests bool) (*Context
 			}
 		}
 	}
-	ld, err := loader.Load(ctx, loader.Options{Dir: cfg.Root, Tests: tests, BuildTags: cfg.BuildTags, MaxFileSizeMB: maxFileSizeMB})
+	ld, err := loader.LoadMeta(ctx, loader.Options{Dir: cfg.Root, Tests: tests, BuildTags: cfg.BuildTags, MaxFileSizeMB: maxFileSizeMB})
 	if err != nil {
 		return nil, err
 	}
-	proj := facts.Build(ld)
+	proj := facts.BuildStreaming(ld)
 	if !cfg.NoCache && cacheKey != "" {
 		saveCachedSnapshot(cacheDir, cacheKey, ld, proj, cfg.Cache.MaxSizeMB, cfg.Audit.CacheMaxAgeDays)
 	}
+	ld.Release()
+	proj.Fset = ld.Fset
+	runtime.GC()
 	g := graph.Build(proj)
 	return &Context{
 		Loaded: ld, Proj: proj, Graph: g, Cfg: cfg,
@@ -80,6 +84,9 @@ func LoadSyntaxAndBuild(ctx context.Context, cfg *config.Config, tests bool) (*C
 		return nil, err
 	}
 	proj := facts.Build(ld)
+	ld.Release()
+	proj.Fset = ld.Fset
+	runtime.GC()
 	g := graph.Build(proj)
 	return &Context{
 		Loaded: ld, Proj: proj, Graph: g, Cfg: cfg,

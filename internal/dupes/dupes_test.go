@@ -341,7 +341,7 @@ func TestSuffixArrayMatchesNaive(t *testing.T) {
 			t.Fatalf("case %d: len mismatch got=%d want=%d", ci, len(got), len(want))
 		}
 		for i := range want {
-			if got[i] != want[i] {
+			if int(got[i]) != want[i] {
 				t.Fatalf("case %d (n=%d): mismatch at %d: got=%v want=%v", ci, len(s), i, got, want)
 			}
 		}

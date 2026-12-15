@@ -155,11 +155,11 @@ type Result struct {
 // tok is one normalized token with byte and line coordinates.
 type tok struct {
 	norm      uint64
-	file      int
-	line      int
-	col       int
-	byteStart int
-	byteEnd   int
+	file      int32
+	line      int32
+	col       int32
+	byteStart int32
+	byteEnd   int32
 }
 
 // fileData is one analyzed file.
@@ -209,58 +209,60 @@ func Detect(proj *facts.Project, opts Options) *Result {
 // ---------------------------------------------------------------------------
 
 func buildIndex(proj *facts.Project, opts Options) *index {
-	idx := &index{}
-	for _, ff := range sortedFiles(proj) {
+	files := sortedFiles(proj)
+	totalBytes := 0
+	var active []*facts.FileFacts
+	for _, ff := range files {
 		if ff.Generated || (opts.Ignore != nil && opts.Ignore(ff.Rel)) || strings.TrimSpace(ff.Src) == "" {
 			continue
 		}
-		fi := len(idx.files)
+		active = append(active, ff)
+		totalBytes += len(ff.Src)
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	idx := &index{
+		files: make([]fileData, 0, len(active)),
+		// Roughly 1 token per ~4.5 bytes of Go source; avoids repeated slice doublings.
+		p: make([]tok, 0, totalBytes/4+len(active)*2),
+	}
+	for _, ff := range active {
+		fi := int32(len(idx.files))
 		idx.files = append(idx.files, fileData{rel: ff.Rel, src: ff.Src, lines: ff.Loc})
-		idx.p = append(idx.p, tokenizeFile(fi, ff, opts)...)
+		idx.p = appendFileTokens(idx.p, fi, ff, opts)
 		// The sentinel blocks clones from crossing a file boundary.
 		idx.p = append(idx.p, tok{})
+		idx.total += ff.Loc
 	}
 	if len(idx.p) == 0 {
 		return nil
 	}
-	for _, f := range idx.files {
-		idx.total += f.lines
-	}
 	return idx
 }
 
-// tokenizeFile normalizes one file's tokens. The scanner exposes only a
-// token's start position, so each token's end byte is the start of the next
-// scanned token; the last token ends at EOF.
-func tokenizeFile(fi int, ff *facts.FileFacts, opts Options) []tok {
+// appendFileTokens streams one file's normalized tokens directly onto dst
+// using 1-token lookahead (avoiding per-file raw/token intermediate slices).
+// Each token's end byte is the start offset of the next scanned token (or EOF).
+func appendFileTokens(dst []tok, fi int32, ff *facts.FileFacts, opts Options) []tok {
 	skip := importSkips(ff, opts.IgnoreImports)
+	srcBytes := []byte(ff.Src)
 	var sc scanner.Scanner
 	fset := token.NewFileSet()
-	f := fset.AddFile("f", -1, len(ff.Src))
-	f.SetLinesForContent([]byte(ff.Src))
-	sc.Init(f, []byte(ff.Src), nil, scanner.ScanComments)
-	type raw struct {
-		pos  token.Pos
-		kind token.Token
-		lit  string
+	f := fset.AddFile("f", -1, len(srcBytes))
+	f.SetLinesForContent(srcBytes)
+	sc.Init(f, srcBytes, nil, scanner.ScanComments)
+
+	pos, kind, lit := sc.Scan()
+	if kind == token.EOF {
+		return dst
 	}
-	var raws []raw
-	var eof token.Pos
-	for {
-		pos, kind, lit := sc.Scan()
-		if kind == token.EOF {
-			eof = pos
-			break
-		}
-		raws = append(raws, raw{pos, kind, lit})
-	}
-	var out []tok
 	// A sentinel between top-level declarations keeps a clone inside one
 	// declaration: a semicolon outside every bracket ends a declaration.
 	depth, boundary := 0, false
-	for i, r := range raws {
-		line := fset.Position(r.pos).Line
-		switch r.kind {
+	for kind != token.EOF {
+		nextPos, nextKind, nextLit := sc.Scan()
+		switch kind {
 		case token.LPAREN, token.LBRACK, token.LBRACE:
 			depth++
 		case token.RPAREN, token.RBRACK, token.RBRACE:
@@ -268,34 +270,30 @@ func tokenizeFile(fi int, ff *facts.FileFacts, opts Options) []tok {
 				depth--
 			}
 		}
-		if r.kind == token.COMMENT || r.kind == token.ILLEGAL {
-			continue
+		if kind != token.COMMENT && kind != token.ILLEGAL {
+			p := f.Position(pos)
+			if !inLines(p.Line, skip) {
+				norm := normalize(kind, lit, opts.Mode)
+				if norm != 0 && norm != 1 {
+					end := f.Offset(nextPos)
+					if boundary {
+						dst = append(dst, tok{})
+					}
+					boundary = kind == token.SEMICOLON && depth == 0
+					dst = append(dst, tok{
+						norm:      norm,
+						file:      fi,
+						line:      int32(p.Line),
+						col:       int32(p.Column - 1),
+						byteStart: int32(p.Offset),
+						byteEnd:   int32(end),
+					})
+				}
+			}
 		}
-		if inLines(line, skip) {
-			continue
-		}
-		norm := normalize(r.kind, r.lit, opts.Mode)
-		if norm == 0 || norm == 1 {
-			continue
-		}
-		end := len(ff.Src)
-		if i+1 < len(raws) {
-			end = fset.Position(raws[i+1].pos).Offset
-		} else {
-			end = fset.Position(eof).Offset
-		}
-		if boundary {
-			out = append(out, tok{})
-		}
-		boundary = r.kind == token.SEMICOLON && depth == 0
-		out = append(out, tok{
-			norm: norm, file: fi, line: line,
-			col:       fset.Position(r.pos).Column - 1,
-			byteStart: fset.Position(r.pos).Offset,
-			byteEnd:   end,
-		})
+		pos, kind, lit = nextPos, nextKind, nextLit
 	}
-	return out
+	return dst
 }
 
 // normalize maps a token to a mode-dependent id. Id 1 is reserved so no real
@@ -352,7 +350,7 @@ func detectGroups(idx *index, opts Options) []Group {
 	}
 	sa := suffixArray(p)
 	lcp := kasaiLCP(p, sa)
-	L := opts.MinTokens
+	L := int32(opts.MinTokens)
 
 	type candidate struct {
 		positions []int
@@ -383,13 +381,15 @@ func detectGroups(idx *index, opts Options) []Group {
 			if isSentinel(&p[p0]) {
 				continue
 			}
-			positions = append(positions, p0)
+			positions = append(positions, int(p0))
 		}
-		if trimmed := idx.trim(positions, minCommon); len(positions) >= opts.MinOccurrences && trimmed >= L {
+		if trimmed := idx.trim(positions, int(minCommon)); len(positions) >= opts.MinOccurrences && trimmed >= opts.MinTokens {
 			cands = append(cands, candidate{positions: positions, length: trimmed})
 		}
 		i = j
 	}
+	sa = nil
+	lcp = nil
 	// Longest (and widest) candidates claim first so shorter sub-clones are
 	// swallowed. A shorter run is still kept when its anchor is free.
 	sort.SliceStable(cands, func(a, b int) bool {
@@ -401,15 +401,23 @@ func detectGroups(idx *index, opts Options) []Group {
 		return cands[a].length > cands[b].length
 	})
 
-	type claim struct{ start, end int }
-	var claimed []claim
+	claimedLen := make([]int32, n)
 	covered := func(pos, length int) bool {
-		for _, c := range claimed {
-			if c.start <= pos && pos <= c.end && length <= c.end-c.start+1 {
-				return true
+		return claimedLen[pos] >= int32(length)
+	}
+	markClaimed := func(positions []int, length int) {
+		l32 := int32(length)
+		for _, p0 := range positions {
+			end := p0 + length
+			if end > n {
+				end = n
+			}
+			for k := p0; k < end; k++ {
+				if l32 > claimedLen[k] {
+					claimedLen[k] = l32
+				}
 			}
 		}
-		return false
 	}
 
 	var groups []Group
@@ -452,15 +460,11 @@ func detectGroups(idx *index, opts Options) []Group {
 		}
 		fp := idx.fingerprint(alive[0], cd.length)
 		if seenFP[fp] {
-			for _, p0 := range alive {
-				claimed = append(claimed, claim{start: p0, end: p0 + cd.length - 1})
-			}
+			markClaimed(alive, cd.length)
 			continue
 		}
 		seenFP[fp] = true
-		for _, p0 := range alive {
-			claimed = append(claimed, claim{start: p0, end: p0 + cd.length - 1})
-		}
+		markClaimed(alive, cd.length)
 		groups = append(groups, Group{
 			Fingerprint: fp, Tokens: cd.length, Lines: lines, Instances: instances,
 		})
@@ -531,10 +535,10 @@ func (idx *index) instances(positions []int, length int, opts Options) []Instanc
 		fd := idx.files[start.file]
 		lastTok := endTokTill(idx, p0, length)
 		in := Instance{
-			Path: fd.rel, StartLine: start.line,
-			EndLine: lastTok.line, StartCol: start.col,
+			Path: fd.rel, StartLine: int(start.line),
+			EndLine: int(lastTok.line), StartCol: int(start.col),
 		}
-		in.EndCol = lineEndCol(fd.src, lastTok.line)
+		in.EndCol = lineEndCol(fd.src, int(lastTok.line))
 		if opts.Fragments {
 			in.Fragment = strings.TrimRight(fd.src[start.byteStart:lastTok.byteEnd], " \t\n")
 		}
@@ -587,42 +591,43 @@ func (idx *index) fingerprint(p0, length int) string {
 }
 
 // suffixArray builds a suffix array in O(N log N) by radix/counting-sort
-// prefix doubling over a coordinate-compressed token alphabet.
-func suffixArray(s []tok) []int {
+// prefix doubling over a coordinate-compressed token alphabet using int32
+// indices to halve working-set memory on large repositories.
+func suffixArray(s []tok) []int32 {
 	n := len(s)
 	if n == 0 {
 		return nil
 	}
 	if n == 1 {
-		return []int{0}
+		return []int32{0}
 	}
 	// Compress token hashes to small integer ranks in [0, maxRank].
-	vals := make([]uint64, n)
-	order := make([]int, n)
+	order := make([]int32, n)
 	for i := range s {
-		vals[i] = s[i].norm
-		order[i] = i
+		order[i] = int32(i)
 	}
-	sort.Slice(order, func(i, j int) bool { return vals[order[i]] < vals[order[j]] })
-	rank := make([]int, n)
-	maxRank := -1
+	sort.Slice(order, func(i, j int) bool { return s[order[i]].norm < s[order[j]].norm })
+	rank := make([]int32, n)
+	maxRank := int32(-1)
 	var prev uint64
 	for idx, oi := range order {
-		if idx == 0 || vals[oi] != prev {
+		v := s[oi].norm
+		if idx == 0 || v != prev {
 			maxRank++
-			prev = vals[oi]
+			prev = v
 		}
 		rank[oi] = maxRank
 	}
 	sa := order
-	bySecond := make([]int, n)
-	tmp := make([]int, n)
-	cnt := make([]int, n)
+	bySecond := make([]int32, n)
+	tmp := make([]int32, n)
+	cnt := make([]int32, n)
+	n32 := int32(n)
 
-	for k := 1; k < n && maxRank < n-1; k *= 2 {
+	for k := int32(1); k < n32 && maxRank < n32-1; k *= 2 {
 		// 1. Order suffixes by second key rank[pos+k] (-1 for pos >= n-k).
 		p := 0
-		for i := n - k; i < n; i++ {
+		for i := n32 - k; i < n32; i++ {
 			bySecond[p] = i
 			p++
 		}
@@ -633,7 +638,7 @@ func suffixArray(s []tok) []int {
 			}
 		}
 		// 2. Stable counting sort by first key rank[pos].
-		classes := maxRank + 1
+		classes := int(maxRank) + 1
 		for i := 0; i < classes; i++ {
 			cnt[i] = 0
 		}
@@ -651,9 +656,9 @@ func suffixArray(s []tok) []int {
 		}
 		// 3. Recompute equivalence-class ranks.
 		tmp[sa[0]] = 0
-		newClasses := 1
+		newClasses := int32(1)
 		for i := 1; i < n; i++ {
-			if rankPair(rank, sa[i-1], sa[i], k, n) < 0 {
+			if rankPair(rank, sa[i-1], sa[i], k, n32) < 0 {
 				newClasses++
 			}
 			tmp[sa[i]] = newClasses - 1
@@ -664,14 +669,14 @@ func suffixArray(s []tok) []int {
 	return sa
 }
 
-func rankPair(rank []int, a, b, k, n int) int {
+func rankPair(rank []int32, a, b, k, n int32) int {
 	if rank[a] != rank[b] {
 		if rank[a] < rank[b] {
 			return -1
 		}
 		return 1
 	}
-	ra, rb := -1, -1
+	ra, rb := int32(-1), int32(-1)
 	if a+k < n {
 		ra = rank[a+k]
 	}
@@ -687,23 +692,23 @@ func rankPair(rank []int, a, b, k, n int) int {
 	return 0
 }
 
-func kasaiLCP(s []tok, sa []int) []int {
+func kasaiLCP(s []tok, sa []int32) []int32 {
 	n := len(s)
-	rank := make([]int, n)
-	lcp := make([]int, n)
+	rank := make([]int32, n)
+	lcp := make([]int32, n)
 	for i, p := range sa {
-		rank[p] = i
+		rank[p] = int32(i)
 	}
 	h := 0
 	for i := 0; i < n; i++ {
 		if rank[i] == 0 {
 			continue
 		}
-		j := sa[rank[i]-1]
+		j := int(sa[rank[i]-1])
 		for i+h < n && j+h < n && s[i+h].norm == s[j+h].norm {
 			h++
 		}
-		lcp[rank[i]] = h
+		lcp[rank[i]] = int32(h)
 		if h > 0 {
 			h--
 		}
@@ -738,18 +743,38 @@ func rankGroups(groups []Group) {
 
 func groupSpread(g Group) int {
 	best := 0
-	for i := 0; i < len(g.Instances); i++ {
-		for j := i + 1; j < len(g.Instances); j++ {
-			a, b := g.Instances[i], g.Instances[j]
-			d := 0
-			if a.Path == b.Path {
-				if b.StartLine-a.StartLine > 0 {
-					d = 1 + (b.StartLine-a.StartLine)/250
-				}
-			} else {
-				d = dirDistance(a.Path, b.Path)
+	type lineSpan struct{ min, max int }
+	byFile := make(map[string]lineSpan, len(g.Instances))
+	seenDir := make(map[string]bool)
+	var dirs [][]string
+	for _, in := range g.Instances {
+		if sp, ok := byFile[in.Path]; !ok {
+			byFile[in.Path] = lineSpan{min: in.StartLine, max: in.StartLine}
+		} else {
+			if in.StartLine < sp.min {
+				sp.min = in.StartLine
 			}
-			if d > best {
+			if in.StartLine > sp.max {
+				sp.max = in.StartLine
+			}
+			byFile[in.Path] = sp
+		}
+		dir := path.Dir(in.Path)
+		if !seenDir[dir] {
+			seenDir[dir] = true
+			dirs = append(dirs, strings.Split(dir, "/"))
+		}
+	}
+	for _, sp := range byFile {
+		if diff := sp.max - sp.min; diff > 0 {
+			if d := 1 + diff/250; d > best {
+				best = d
+			}
+		}
+	}
+	for i := 0; i < len(dirs); i++ {
+		for j := i + 1; j < len(dirs); j++ {
+			if d := dirPartsDistance(dirs[i], dirs[j]); d > best {
 				best = d
 			}
 		}
@@ -757,9 +782,7 @@ func groupSpread(g Group) int {
 	return best
 }
 
-func dirDistance(a, b string) int {
-	as := strings.Split(path.Dir(a), "/")
-	bs := strings.Split(path.Dir(b), "/")
+func dirPartsDistance(as, bs []string) int {
 	i := 0
 	for i < len(as) && i < len(bs) && as[i] == bs[i] {
 		i++
@@ -1069,23 +1092,33 @@ func importSkips(ff *facts.FileFacts, enabled bool) [][2]int {
 		return nil
 	}
 	var ranges [][2]int
-	lines := strings.Split(ff.Src, "\n")
 	inBlock := false
 	var block [2]int
-	for i, ln := range lines {
+	src := ff.Src
+	lineNum := 0
+	for len(src) > 0 {
+		lineNum++
+		var ln string
+		if nl := strings.IndexByte(src, '\n'); nl >= 0 {
+			ln = src[:nl]
+			src = src[nl+1:]
+		} else {
+			ln = src
+			src = ""
+		}
 		t := strings.TrimSpace(ln)
 		switch {
 		case !inBlock && strings.HasPrefix(t, "import ("):
 			inBlock = true
-			block = [2]int{i + 1, i + 1}
+			block = [2]int{lineNum, lineNum}
 		case inBlock:
-			block[1] = i + 1
+			block[1] = lineNum
 			if strings.Contains(t, ")") {
 				ranges = append(ranges, block)
 				inBlock = false
 			}
 		case strings.HasPrefix(t, "import ") && !inBlock:
-			ranges = append(ranges, [2]int{i + 1, i + 1})
+			ranges = append(ranges, [2]int{lineNum, lineNum})
 		}
 	}
 	return ranges

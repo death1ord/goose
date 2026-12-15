@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -60,6 +63,7 @@ type Loaded struct {
 	SkippedFiles []SkippedFile
 
 	typesByPath map[string]*types.Package
+	exportFset  *token.FileSet
 }
 
 // SkippedFile is one size-guard exclusion.
@@ -645,6 +649,342 @@ func resolveSyntaxPkgPath(dir, absRoot string, mod Module, wsMods map[string]Mod
 	return filepath.ToSlash(rel)
 }
 
+// LoadMeta runs go list to collect package metadata, import graphs, file lists,
+// and compiled export-data paths without parsing ASTs or type-checking every
+// package into memory at once. Pair with CheckPackage (via facts.BuildStreaming)
+// to keep peak Syntax + TypesInfo memory bounded to one package at a time.
+func LoadMeta(ctx context.Context, opts Options) (*Loaded, error) {
+	if opts.Dir == "" {
+		opts.Dir = "."
+	}
+	mod, err := FindModule(opts.Dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(opts.Patterns) == 0 {
+		opts.Patterns = defaultLoadPatterns(opts.Dir, mod)
+	}
+	cfg := &packages.Config{
+		// Metadata + export files only (no NeedSyntax/NeedTypes/NeedTypesInfo):
+		// NeedDeps here populates dep.PkgPath, dep.Imports, and dep.ExportFile
+		// without parsing or type-checking dependencies from source.
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
+			packages.NeedImports | packages.NeedDeps | packages.NeedExportFile | packages.NeedModule,
+		Dir:     opts.Dir,
+		Tests:   opts.Tests,
+		Context: ctx,
+	}
+	if len(opts.BuildTags) > 0 {
+		cfg.BuildFlags = []string{"-tags=" + strings.Join(opts.BuildTags, ",")}
+	}
+	pkgs, err := packages.Load(cfg, opts.Patterns...)
+	if err != nil {
+		return nil, fmt.Errorf("go/packages: %w", err)
+	}
+	out := &Loaded{
+		Pkgs:       pkgs,
+		Fset:       token.NewFileSet(),
+		exportFset: token.NewFileSet(),
+		Files:      map[string]*FileEntry{},
+		Tests:      opts.Tests,
+		Module:     mod,
+	}
+	skipSeen := map[string]bool{}
+	for _, p := range pkgs {
+		if isTestMainPkg(p) {
+			continue
+		}
+		for _, e := range p.Errors {
+			out.TypeErrors = append(out.TypeErrors, e.Error())
+		}
+		files := p.CompiledGoFiles
+		if len(files) == 0 {
+			files = p.GoFiles
+		}
+		for _, path := range files {
+			if path == "" {
+				continue
+			}
+			if _, ok := out.Files[path]; ok {
+				continue
+			}
+			entry := &FileEntry{
+				Path:   path,
+				Pkg:    p,
+				InTest: strings.HasSuffix(path, "_test.go"),
+			}
+			if opts.MaxFileSizeMB > 0 {
+				if st, serr := os.Stat(path); serr == nil && st.Size() > int64(opts.MaxFileSizeMB*1024*1024) {
+					entry.Skipped = true
+					if !skipSeen[path] {
+						skipSeen[path] = true
+						out.SkippedFiles = append(out.SkippedFiles, SkippedFile{Path: path, Bytes: st.Size()})
+					}
+				}
+			}
+			out.Files[path] = entry
+		}
+	}
+	if len(out.Files) == 0 {
+		if len(out.TypeErrors) > 0 {
+			return out, fmt.Errorf("no Go files could be parsed: %s", out.TypeErrors[0])
+		}
+		return out, fmt.Errorf("no Go packages found under %s", opts.Dir)
+	}
+	return out, nil
+}
+
+func isTestMainPkg(p *packages.Package) bool {
+	return p == nil || strings.HasSuffix(p.PkgPath, ".test") || strings.HasSuffix(p.ID, ".test")
+}
+
+// IsTestVariant reports whether p is a test-augmented or external test package
+// produced by go/packages under Tests: true.
+func IsTestVariant(p *packages.Package) bool {
+	return p != nil && strings.Contains(p.ID, " [") && strings.HasSuffix(p.ID, ".test]")
+}
+
+// OrderedProjectPackages returns project packages (excluding generated .test
+// main binaries) ordered with non-test packages first in topological dependency
+// order, followed by test variants and external _test packages.
+func (l *Loaded) OrderedProjectPackages() []*packages.Package {
+	var nonTest, inPkgTests, extTests []*packages.Package
+	byPath := map[string]*packages.Package{}
+	for _, p := range l.Pkgs {
+		if isTestMainPkg(p) || !l.IsProjectPkg(p) {
+			continue
+		}
+		if strings.HasSuffix(p.PkgPath, "_test") {
+			extTests = append(extTests, p)
+			continue
+		}
+		if IsTestVariant(p) {
+			inPkgTests = append(inPkgTests, p)
+			continue
+		}
+		nonTest = append(nonTest, p)
+		if _, exists := byPath[p.PkgPath]; !exists {
+			byPath[p.PkgPath] = p
+		}
+	}
+	sort.Slice(nonTest, func(i, j int) bool { return nonTest[i].ID < nonTest[j].ID })
+	sort.Slice(inPkgTests, func(i, j int) bool { return inPkgTests[i].ID < inPkgTests[j].ID })
+	sort.Slice(extTests, func(i, j int) bool { return extTests[i].ID < extTests[j].ID })
+
+	var ordered []*packages.Package
+	state := map[*packages.Package]int{} // 0=unvisited, 1=visiting, 2=done
+	var visit func(p *packages.Package)
+	visit = func(p *packages.Package) {
+		if state[p] != 0 {
+			return
+		}
+		state[p] = 1
+		var deps []*packages.Package
+		for _, dep := range p.Imports {
+			if dp := byPath[dep.PkgPath]; dp != nil && dp != p {
+				deps = append(deps, dp)
+			}
+		}
+		sort.Slice(deps, func(i, j int) bool { return deps[i].ID < deps[j].ID })
+		for _, dp := range deps {
+			visit(dp)
+		}
+		state[p] = 2
+		ordered = append(ordered, p)
+	}
+	for _, p := range nonTest {
+		visit(p)
+	}
+	ordered = append(ordered, inPkgTests...)
+	return append(ordered, extTests...)
+}
+
+// CheckPackage parses and type-checks a single metadata-loaded project package
+// using shared export-data/in-memory dependency types. Callers should discard
+// the returned syntax, srcs, and info immediately after extracting facts so
+// peak memory stays bounded to one package at a time.
+func (l *Loaded) CheckPackage(p *packages.Package) (syntax []*ast.File, paths []string, srcs [][]byte, info *types.Info, tpkg *types.Package) {
+	files := p.CompiledGoFiles
+	if len(files) == 0 {
+		files = p.GoFiles
+	}
+	if l.Fset == nil {
+		l.Fset = token.NewFileSet()
+	}
+	if l.exportFset == nil {
+		l.exportFset = token.NewFileSet()
+	}
+	syntax = make([]*ast.File, 0, len(files))
+	paths = make([]string, 0, len(files))
+	srcs = make([][]byte, 0, len(files))
+	for _, path := range files {
+		if path == "" {
+			continue
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			l.TypeErrors = append(l.TypeErrors, rerr.Error())
+			continue
+		}
+		f, perr := parser.ParseFile(l.Fset, path, data, parser.ParseComments)
+		if perr != nil {
+			l.TypeErrors = append(l.TypeErrors, perr.Error())
+		}
+		if f == nil {
+			continue
+		}
+		syntax = append(syntax, f)
+		paths = append(paths, path)
+		srcs = append(srcs, data)
+	}
+	if len(syntax) == 0 {
+		return syntax, paths, srcs, nil, nil
+	}
+	info = &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Instances:  make(map[*ast.Ident]types.Instance),
+	}
+	sizes := types.SizesFor("gc", runtime.GOARCH)
+	if sizes == nil {
+		sizes = &types.StdSizes{WordSize: 8, MaxAlign: 8}
+	}
+	tcfg := &types.Config{
+		Importer: &metaImporter{loaded: l, pkg: p},
+		Sizes:    sizes,
+		Error: func(err error) {
+			l.TypeErrors = append(l.TypeErrors, err.Error())
+		},
+	}
+	if p.Module != nil && p.Module.GoVersion != "" {
+		tcfg.GoVersion = "go" + strings.TrimPrefix(p.Module.GoVersion, "go")
+	}
+	tpkg, _ = tcfg.Check(p.PkgPath, l.Fset, syntax, info)
+	p.Types = tpkg
+	if !IsTestVariant(p) && tpkg != nil {
+		if l.typesByPath == nil {
+			l.typesByPath = map[string]*types.Package{}
+		}
+		l.typesByPath[p.PkgPath] = tpkg
+	}
+	return syntax, paths, srcs, info, tpkg
+}
+
+type metaImporter struct {
+	loaded     *Loaded
+	pkg        *packages.Package
+	inProgress map[string]bool
+}
+
+func (m *metaImporter) Import(path string) (*types.Package, error) {
+	if path == "unsafe" {
+		return types.Unsafe, nil
+	}
+	l := m.loaded
+	if l.typesByPath == nil {
+		l.typesByPath = map[string]*types.Package{}
+	}
+	dep := m.pkg.Imports[path]
+	// External _test packages import the test-augmented variant (e.g.
+	// export_test.go hooks); prefer its in-memory Types when already checked.
+	if dep != nil && IsTestVariant(dep) && dep.Types != nil {
+		return dep.Types, nil
+	}
+	lookupPath := path
+	if dep != nil && dep.PkgPath != "" {
+		lookupPath = dep.PkgPath
+	}
+	if existing := l.typesByPath[lookupPath]; existing != nil && existing.Complete() {
+		if dep != nil && dep.Types == nil {
+			dep.Types = existing
+		}
+		return existing, nil
+	}
+	if dep != nil && dep.ExportFile != "" {
+		if tp := l.CompleteTypes(dep); tp != nil {
+			return tp, nil
+		}
+	}
+	if existing := l.typesByPath[lookupPath]; existing != nil {
+		return existing, nil
+	}
+	// Fallback when go list -export produced no export file for a dependency
+	// (e.g. an incomplete transitive dep): type-check it from its source files,
+	// matching go/packages's fallback behavior.
+	if dep != nil && !m.inProgress[lookupPath] {
+		files := dep.CompiledGoFiles
+		if len(files) == 0 {
+			files = dep.GoFiles
+		}
+		if len(files) > 0 {
+			if m.inProgress == nil {
+				m.inProgress = map[string]bool{}
+			}
+			m.inProgress[lookupPath] = true
+			defer delete(m.inProgress, lookupPath)
+			fset := l.exportFset
+			if fset == nil {
+				fset = l.Fset
+			}
+			var syntax []*ast.File
+			for _, fp := range files {
+				if f, err := parser.ParseFile(fset, fp, nil, 0); err == nil && f != nil {
+					syntax = append(syntax, f)
+				}
+			}
+			if len(syntax) > 0 {
+				sizes := types.SizesFor("gc", runtime.GOARCH)
+				if sizes == nil {
+					sizes = &types.StdSizes{WordSize: 8, MaxAlign: 8}
+				}
+				subCfg := &types.Config{
+					Importer: &metaImporter{loaded: l, pkg: dep, inProgress: m.inProgress},
+					Sizes:    sizes,
+					Error:    func(error) {},
+				}
+				if dep.Module != nil && dep.Module.GoVersion != "" {
+					subCfg.GoVersion = "go" + strings.TrimPrefix(dep.Module.GoVersion, "go")
+				}
+				tpkg, _ := subCfg.Check(lookupPath, fset, syntax, nil)
+				if tpkg != nil {
+					dep.Types = tpkg
+					l.typesByPath[lookupPath] = tpkg
+					return tpkg, nil
+				}
+			}
+		}
+	}
+	if tp, err := importer.Default().Import(lookupPath); err == nil && tp != nil {
+		l.typesByPath[lookupPath] = tp
+		return tp, nil
+	}
+	return nil, fmt.Errorf("could not import %s", path)
+}
+
+// Release drops ASTs, TypesInfo, dependency type scopes, and import closures
+// once facts have been built, keeping only lightweight package stubs and
+// metadata needed by downstream reporting and diagnostics.
+func (l *Loaded) Release() {
+	if l == nil {
+		return
+	}
+	if len(l.Pkgs) > 0 {
+		stubs := make([]*packages.Package, len(l.Pkgs))
+		for i, p := range l.Pkgs {
+			if p != nil {
+				stubs[i] = &packages.Package{ID: p.ID, PkgPath: p.PkgPath, Name: p.Name}
+			}
+		}
+		l.Pkgs = stubs
+	}
+	l.Files = map[string]*FileEntry{}
+	l.typesByPath = nil
+	l.exportFset = nil
+	l.Fset = token.NewFileSet()
+}
+
 // CompleteTypes returns p.Types with every declaration of p present. Load
 // reads export data only for the project's direct imports, so an indirect
 // dependency may hold only the objects those imports mention (or nil if no
@@ -685,7 +1025,11 @@ func (l *Loaded) CompleteTypes(p *packages.Package) *types.Package {
 	if err != nil {
 		return p.Types
 	}
-	tp, err := gcexportdata.Read(r, l.Fset, l.typesByPath, p.PkgPath)
+	fset := l.exportFset
+	if fset == nil {
+		fset = l.Fset
+	}
+	tp, err := gcexportdata.Read(r, fset, l.typesByPath, p.PkgPath)
 	if err == nil && tp != nil {
 		p.Types = tp
 		l.typesByPath[p.PkgPath] = tp

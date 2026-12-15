@@ -10,8 +10,9 @@ import (
 	"strings"
 	"unicode"
 
-	"golang.org/x/tools/go/packages"
 	"goose/internal/loader"
+
+	"golang.org/x/tools/go/packages"
 )
 
 // Build collects the entity and usage view of a loaded project.
@@ -35,25 +36,7 @@ func moduleInfoFromLoader(m loader.Module) ModuleInfo {
 }
 
 func Build(ld *loader.Loaded) *Project {
-	b := &builder{
-		ld:         ld,
-		objectKeys: map[types.Object]Key{},
-		methodRecv: map[Key]string{},
-		fieldKeys:  map[string][]Key{},
-	}
-	b.proj = &Project{
-		Module:             moduleInfoFromLoader(ld.Module),
-		Files:              map[string]*FileFacts{},
-		Entities:           map[Key]*Entity{},
-		Uses:               map[Key][]UseSite{},
-		EntryPkgs:          map[string]bool{},
-		InterfaceMethods:   map[Key][]Key{},
-		InterfaceSatisfied: map[Key]bool{},
-		ReflectivePkgs:     map[string]bool{},
-		SkippedFiles:       map[string]bool{},
-		EntitySpans:        map[Key][]Span{},
-		Fset:               ld.Fset,
-	}
+	b := newBuilder(ld)
 	for _, entry := range ld.Files {
 		if !ld.IsProjectPkg(entry.Pkg) || entry.Syntax == nil {
 			continue
@@ -66,6 +49,121 @@ func Build(ld *loader.Loaded) *Project {
 		}
 		b.collectUses(entry)
 	}
+	b.finish()
+	return b.proj
+}
+
+// BuildStreaming parses and type-checks one metadata-loaded project package at
+// a time (via ld.CheckPackage), extracts all facts, and immediately discards
+// each package's AST and TypesInfo before moving to the next package. This
+// keeps peak memory bounded to O(1 package) instead of O(entire repository).
+func BuildStreaming(ld *loader.Loaded) *Project {
+	b := newBuilder(ld)
+	b.instConcretes = map[Key][]types.Type{}
+	b.instIfaces = map[Key][]*types.Interface{}
+	b.instSeen = map[Key]map[string]bool{}
+	b.instCollected = true
+	b.reflectScanned = true
+
+	ordered := ld.OrderedProjectPackages()
+	needVariantTypes := map[*packages.Package]bool{}
+	for _, p := range ordered {
+		for _, dep := range p.Imports {
+			if loader.IsTestVariant(dep) {
+				needVariantTypes[dep] = true
+			}
+		}
+	}
+
+	processed := map[string]bool{}
+	for _, pkg := range ordered {
+		syntax, paths, srcs, info, tpkg := ld.CheckPackage(pkg)
+		if len(syntax) == 0 {
+			continue
+		}
+		pkg.TypesInfo = info
+		var entries []*loader.FileEntry
+		for i, f := range syntax {
+			path := paths[i]
+			if path == "" || processed[path] {
+				continue
+			}
+			processed[path] = true
+			skipped := false
+			if meta := ld.Files[path]; meta != nil {
+				skipped = meta.Skipped
+			}
+			entries = append(entries, &loader.FileEntry{
+				Path:    path,
+				Pkg:     pkg,
+				Syntax:  f,
+				Types:   tpkg,
+				Src:     srcs[i],
+				InTest:  strings.HasSuffix(path, "_test.go"),
+				Skipped: skipped,
+			})
+		}
+		for _, entry := range entries {
+			b.collectFile(entry)
+			entry.Src = nil
+		}
+		if info != nil {
+			for _, entry := range entries {
+				b.collectUses(entry)
+				b.scanReflectCalls(entry)
+			}
+			b.recordInstantiatedTypes(info)
+		}
+		// Release per-package ASTs, source bytes, and TypesInfo immediately.
+		hasTestTypeOrMethod := false
+		for _, entry := range entries {
+			if ff := b.proj.Files[entry.Path]; ff != nil {
+				for _, key := range ff.Entities {
+					ent := b.proj.Entities[key]
+					if ent != nil && (ent.Kind == KindType || ent.Kind == KindInterface || ent.Kind == KindMethod) {
+						hasTestTypeOrMethod = true
+					}
+					clearEntityAST(ent)
+				}
+			}
+			entry.Syntax = nil
+			entry.Src = nil
+			entry.Pkg = nil
+			entry.Types = nil
+		}
+		pkg.TypesInfo = nil
+		pkg.Syntax = nil
+		if loader.IsTestVariant(pkg) && !hasTestTypeOrMethod && !needVariantTypes[pkg] {
+			pkg.Types = nil
+		}
+	}
+	b.finish()
+	return b.proj
+}
+
+func newBuilder(ld *loader.Loaded) *builder {
+	return &builder{
+		ld:         ld,
+		objectKeys: map[types.Object]Key{},
+		methodRecv: map[Key]string{},
+		fieldKeys:  map[string][]Key{},
+		proj: &Project{
+			Module:             moduleInfoFromLoader(ld.Module),
+			Files:              map[string]*FileFacts{},
+			Entities:           map[Key]*Entity{},
+			Uses:               map[Key][]UseSite{},
+			EntryPkgs:          map[string]bool{},
+			InterfaceMethods:   map[Key][]Key{},
+			InterfaceSatisfied: map[Key]bool{},
+			ReflectivePkgs:     map[string]bool{},
+			SkippedFiles:       map[string]bool{},
+			EntitySpans:        map[Key][]Span{},
+			Fset:               ld.Fset,
+		},
+	}
+}
+
+func (b *builder) finish() {
 	ownSpans := map[Key]Span{}
 	for k, sps := range b.proj.EntitySpans {
 		if len(sps) > 0 {
@@ -76,7 +174,20 @@ func Build(ld *loader.Loaded) *Project {
 	b.resolve()
 	b.finalizePerfIssues()
 	b.populateContainingKeys(ownSpans)
-	return b.proj
+	for _, e := range b.proj.Entities {
+		clearEntityAST(e)
+	}
+}
+
+func clearEntityAST(e *Entity) {
+	if e == nil {
+		return
+	}
+	e.DeclNode = nil
+	if e.Func != nil {
+		e.Func.Node = nil
+		e.Func.Body = nil
+	}
 }
 
 // builder holds one collection pass.
@@ -90,7 +201,12 @@ type builder struct {
 	// types.Objects) can still resolve to its entity when the name is unique.
 	fieldKeys map[string][]Key
 	rwTracker *rwLockTracker
-	// aliasChecked guards the one-time alias-entity pass.
+
+	instConcretes  map[Key][]types.Type
+	instIfaces     map[Key][]*types.Interface
+	instSeen       map[Key]map[string]bool
+	instCollected  bool
+	reflectScanned bool
 }
 
 // resolveObjKey maps a used object to its entity key. Identity is the fast
@@ -682,6 +798,13 @@ func (b *builder) recordUse(u UseSite) {
 		return
 	}
 	_ = u.Containing()
+	if u.File == "" && u.Line == 0 {
+		for _, prev := range b.proj.Uses[u.Key] {
+			if prev == u {
+				return
+			}
+		}
+	}
 	b.proj.Uses[u.Key] = append(b.proj.Uses[u.Key], u)
 }
 
@@ -845,9 +968,25 @@ func satisfiesAny(ts []types.Type, it *types.Interface) bool {
 }
 
 func (b *builder) collectInstantiatedTypes() (concretes map[Key][]types.Type, ifaces map[Key][]*types.Interface) {
-	concretes = map[Key][]types.Type{}
-	ifaces = map[Key][]*types.Interface{}
-	seen := map[Key]map[string]bool{}
+	if !b.instCollected {
+		b.instConcretes = map[Key][]types.Type{}
+		b.instIfaces = map[Key][]*types.Interface{}
+		b.instSeen = map[Key]map[string]bool{}
+		for _, pkg := range b.ld.Pkgs {
+			if pkg.TypesInfo == nil || !b.ld.IsProjectPkg(pkg) {
+				continue
+			}
+			b.recordInstantiatedTypes(pkg.TypesInfo)
+		}
+		b.instCollected = true
+	}
+	return b.instConcretes, b.instIfaces
+}
+
+func (b *builder) recordInstantiatedTypes(info *types.Info) {
+	if info == nil {
+		return
+	}
 	add := func(t types.Type) {
 		if t == nil {
 			return
@@ -870,12 +1009,12 @@ func (b *builder) collectInstantiatedTypes() (concretes map[Key][]types.Type, if
 			if _, ok := b.proj.InterfaceMethods[key]; !ok {
 				return
 			}
-			if seen[key] == nil {
-				seen[key] = map[string]bool{}
+			if b.instSeen[key] == nil {
+				b.instSeen[key] = map[string]bool{}
 			}
-			if !seen[key][sig] {
-				seen[key][sig] = true
-				ifaces[key] = append(ifaces[key], it)
+			if !b.instSeen[key][sig] {
+				b.instSeen[key][sig] = true
+				b.instIfaces[key] = append(b.instIfaces[key], it)
 			}
 			return
 		}
@@ -883,26 +1022,20 @@ func (b *builder) collectInstantiatedTypes() (concretes map[Key][]types.Type, if
 		if _, ok := b.proj.Entities[key]; !ok {
 			return
 		}
-		if seen[key] == nil {
-			seen[key] = map[string]bool{}
+		if b.instSeen[key] == nil {
+			b.instSeen[key] = map[string]bool{}
 		}
-		if !seen[key][sig] {
-			seen[key][sig] = true
-			concretes[key] = append(concretes[key], named)
-		}
-	}
-	for _, pkg := range b.ld.Pkgs {
-		if pkg.TypesInfo == nil || !b.ld.IsProjectPkg(pkg) {
-			continue
-		}
-		for _, inst := range pkg.TypesInfo.Instances {
-			add(inst.Type)
-		}
-		for _, tv := range pkg.TypesInfo.Types {
-			add(tv.Type)
+		if !b.instSeen[key][sig] {
+			b.instSeen[key][sig] = true
+			b.instConcretes[key] = append(b.instConcretes[key], named)
 		}
 	}
-	return concretes, ifaces
+	for _, inst := range info.Instances {
+		add(inst.Type)
+	}
+	for _, tv := range info.Types {
+		add(tv.Type)
+	}
 }
 
 // interfacesByFirstMethod indexes every named interface in the loaded packages
@@ -1138,36 +1271,46 @@ var reflectFuncs = map[string]bool{
 	"TypeOf": true, "ValueOf": true, "DeepEqual": true,
 }
 
-func (b *builder) creditReflection() {
-	for _, entry := range b.ld.Files {
-		if !b.ld.IsProjectPkg(entry.Pkg) || entry.Syntax == nil || entry.Pkg.TypesInfo == nil {
-			continue
-		}
-		info := entry.Pkg.TypesInfo
-		ast.Inspect(entry.Syntax, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, isSel := call.Fun.(*ast.SelectorExpr)
-			if !isSel {
-				return true
-			}
-			obj := info.Uses[sel.Sel]
-			if obj == nil || obj.Pkg() == nil {
-				return true
-			}
-			if !reflectCodecs[obj.Pkg().Path()] || !reflectFuncs[sel.Sel.Name] {
-				return true
-			}
-			b.proj.ReflectivePkgs[entry.Pkg.PkgPath] = true
-			for _, arg := range call.Args {
-				if t := info.TypeOf(arg); t != nil {
-					b.creditFieldsOf(t, entry.Pkg.PkgPath)
-				}
-			}
+func (b *builder) scanReflectCalls(entry *loader.FileEntry) {
+	if entry == nil || entry.Syntax == nil || entry.Pkg == nil || entry.Pkg.TypesInfo == nil {
+		return
+	}
+	info := entry.Pkg.TypesInfo
+	ast.Inspect(entry.Syntax, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
 			return true
-		})
+		}
+		sel, isSel := call.Fun.(*ast.SelectorExpr)
+		if !isSel {
+			return true
+		}
+		obj := info.Uses[sel.Sel]
+		if obj == nil || obj.Pkg() == nil {
+			return true
+		}
+		if !reflectCodecs[obj.Pkg().Path()] || !reflectFuncs[sel.Sel.Name] {
+			return true
+		}
+		b.proj.ReflectivePkgs[entry.Pkg.PkgPath] = true
+		for _, arg := range call.Args {
+			if t := info.TypeOf(arg); t != nil {
+				b.creditFieldsOf(t, entry.Pkg.PkgPath)
+			}
+		}
+		return true
+	})
+}
+
+func (b *builder) creditReflection() {
+	if !b.reflectScanned {
+		for _, entry := range b.ld.Files {
+			if !b.ld.IsProjectPkg(entry.Pkg) {
+				continue
+			}
+			b.scanReflectCalls(entry)
+		}
+		b.reflectScanned = true
 	}
 	if len(b.proj.ReflectivePkgs) > 0 {
 		seen := map[Key]bool{}
@@ -1617,11 +1760,28 @@ func isTestName(name string) bool {
 }
 
 func parseDocTags(doc string) map[string]bool {
-	out := map[string]bool{}
-	for _, line := range strings.Split(doc, "\n") {
+	if doc == "" || !strings.Contains(doc, "@") {
+		return nil
+	}
+	var out map[string]bool
+	for len(doc) > 0 {
+		var line string
+		if nl := strings.IndexByte(doc, '\n'); nl >= 0 {
+			line = doc[:nl]
+			doc = doc[nl+1:]
+		} else {
+			line = doc
+			doc = ""
+		}
 		line = strings.TrimSpace(line)
-		if len(line) > 1 && line[0] == '@' && strings.Fields(line)[0] != "@" {
-			out[strings.Fields(line)[0]] = true
+		if len(line) > 1 && line[0] == '@' {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] != "@" {
+				if out == nil {
+					out = map[string]bool{}
+				}
+				out[fields[0]] = true
+			}
 		}
 	}
 	return out

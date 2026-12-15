@@ -535,3 +535,100 @@ func TestServerResponse(t *testing.T) {
 		t.Errorf("false positive %s", extra)
 	}
 }
+
+func TestBuildStreamingParityWithBuild(t *testing.T) {
+	files := map[string]string{
+		"go.mod": "module testmod\n\ngo 1.24\n",
+		"lib/lib.go": `package lib
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+type Box[T any] struct {
+	Value T
+}
+
+func (b Box[T]) String() string { return fmt.Sprint(b.Value) }
+
+type Payload struct {
+	ID string ` + "`json:\"id\"`" + `
+}
+
+func secret() int { return 42 }
+
+func Encode(p Payload) ([]byte, error) { return json.Marshal(p) }
+`,
+		"lib/export_test.go": `package lib
+
+func ExportedForTest() int { return secret() }
+`,
+		"lib/lib_ext_test.go": `package lib_test
+
+import (
+	"testing"
+
+	"testmod/lib"
+)
+
+func TestExportHook(t *testing.T) {
+	if lib.ExportedForTest() != 42 {
+		t.Fatal("bad hook")
+	}
+}
+`,
+		"main.go": `package main
+
+import (
+	"fmt"
+
+	"testmod/lib"
+)
+
+func main() {
+	b := lib.Box[int]{Value: 7}
+	raw, _ := lib.Encode(lib.Payload{ID: "x"})
+	fmt.Println(b, len(raw))
+}
+`,
+	}
+	dir := writeTestModule(t, files)
+
+	ldFull, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatalf("loader.Load failed: %v", err)
+	}
+	projFull := facts.Build(ldFull)
+
+	ldMeta, err := loader.LoadMeta(context.Background(), loader.Options{Dir: dir, Tests: true})
+	if err != nil {
+		t.Fatalf("loader.LoadMeta failed: %v", err)
+	}
+	projStream := facts.BuildStreaming(ldMeta)
+
+	if len(projFull.Entities) != len(projStream.Entities) {
+		t.Fatalf("entity count mismatch: full=%d streaming=%d", len(projFull.Entities), len(projStream.Entities))
+	}
+	for k := range projFull.Entities {
+		if projStream.Entities[k] == nil {
+			t.Errorf("streaming missing entity %s", k)
+		}
+		fullLive := len(projFull.LiveUses(k)) > 0
+		streamLive := len(projStream.LiveUses(k)) > 0
+		if fullLive != streamLive {
+			t.Errorf("liveness mismatch for %s: full=%v streaming=%v", k, fullLive, streamLive)
+		}
+	}
+	// Verify export_test.go hook kept lib.secret live in streaming mode.
+	secretKey := facts.MakeKey(facts.KindFunc, "testmod/lib", "", "secret")
+	if len(projStream.LiveUses(secretKey)) == 0 {
+		t.Errorf("expected lib.secret to be live via export_test.go + lib_ext_test.go")
+	}
+	// Verify Release clears heavy fields while keeping package count.
+	pkgCount := len(ldMeta.Pkgs)
+	ldMeta.Release()
+	if len(ldMeta.Pkgs) != pkgCount || len(ldMeta.Files) != 0 {
+		t.Errorf("Release() mismatch: pkgs=%d (want %d) files=%d (want 0)", len(ldMeta.Pkgs), pkgCount, len(ldMeta.Files))
+	}
+}
