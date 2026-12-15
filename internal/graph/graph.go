@@ -65,12 +65,17 @@ func Build(p *facts.Project) *Graph {
 	return g
 }
 
-// EntryPackages returns root packages: those with a main function, plus any
-// matching a config entry glob.
+// EntryPackages returns root packages: those with a main function, the public
+// packages of library modules, plus any matching a config entry glob.
 func (g *Graph) EntryPackages(cfg *config.Config) []string {
 	roots := map[string]bool{}
 	for pkg := range g.Pkg.EntryPkgs {
 		roots[pkg] = true
+	}
+	for _, pkgs := range g.LibraryModules(cfg) {
+		for _, pkg := range pkgs {
+			roots[pkg] = true
+		}
 	}
 	addPatterns := func(patterns []string) {
 		for _, pattern := range patterns {
@@ -95,6 +100,47 @@ func (g *Graph) EntryPackages(cfg *config.Config) []string {
 		out = append(out, pkg)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// LibraryModules maps each module (go.mod or go.work member) that has no main
+// package to its non-internal packages. Other modules import a library's API,
+// so these packages are entry roots unless publicPackages is set.
+func (g *Graph) LibraryModules(cfg *config.Config) map[string][]string {
+	if len(cfg.PublicPackages) > 0 {
+		return nil
+	}
+	mods := []string{g.Pkg.Module.Path}
+	for _, m := range g.Pkg.Module.WorkspaceModules {
+		mods = append(mods, m.Path)
+	}
+	// moduleOf returns the longest module path owning pkg, or "" when none
+	// does; packages of no known module keep the old behavior.
+	moduleOf := func(pkg string) string {
+		best := ""
+		for _, m := range mods {
+			if len(m) > len(best) && (pkg == m || strings.HasPrefix(pkg, m+"/")) {
+				best = m
+			}
+		}
+		return best
+	}
+	hasMain := map[string]bool{}
+	for pkg := range g.Pkg.EntryPkgs {
+		hasMain[moduleOf(pkg)] = true
+	}
+	out := map[string][]string{}
+	seen := map[string]bool{}
+	for _, ff := range g.Pkg.Files {
+		pkg := ff.PkgPath
+		if ff.InTest || seen[pkg] || strings.Contains("/"+pkg+"/", "/internal/") {
+			continue
+		}
+		seen[pkg] = true
+		if mod := moduleOf(pkg); mod != "" && !hasMain[mod] {
+			out[mod] = append(out[mod], pkg)
+		}
+	}
 	return out
 }
 

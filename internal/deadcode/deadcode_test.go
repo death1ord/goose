@@ -1248,3 +1248,60 @@ func TestIgnoreExportsAndPublicPackages(t *testing.T) {
 		t.Errorf("expected only DeadExport, got %v", syms)
 	}
 }
+
+// A module with no main package is a library: other modules import its
+// non-internal packages, so they must not be reported as unused files and
+// their exports stay live. A module with a main package is unchanged.
+func TestLibraryModuleKeepsPublicAPI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	for _, app := range []bool{false, true} {
+		dir := t.TempDir()
+		// strutil intentionally has no _test.go so reachability depends on
+		// library-module detection rather than test-package roots.
+		files := map[string]string{
+			"go.mod":                    "module testmod\n\ngo 1.24\n",
+			"strutil/strutil.go":        "package strutil\n\nfunc Reverse(s string) string { return s }\n",
+			"internal/unused/unused.go": "package unused\n\nfunc Helper() int { return 1 }\n",
+		}
+		if app {
+			files["main.go"] = "package main\n\nfunc main() {}\n"
+		}
+		for name, body := range files {
+			full := filepath.Join(dir, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg := config.Defaults()
+		cfg.Root = dir
+		ld, err := loader.Load(context.Background(), loader.Options{Dir: dir, Tests: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proj := facts.Build(ld)
+		res := Run(&Analysis{Proj: proj, Graph: graph.Build(proj), Cfg: cfg})
+
+		got := map[string]bool{}
+		for _, f := range res.Findings {
+			got[f.Kind+" "+f.Path] = true
+		}
+		if got["unused-file strutil/strutil.go"] != app {
+			t.Errorf("app=%v: unused-file strutil/strutil.go reported=%v, want %v (findings %v)", app, !app, app, got)
+		}
+		if got["unused-export strutil/strutil.go"] {
+			t.Errorf("app=%v: exported Reverse must not be an unused-export", app)
+		}
+		if !got["unused-file internal/unused/unused.go"] {
+			t.Errorf("app=%v: an unimported internal package is still an unused file, got %v", app, got)
+		}
+		note := len(res.Diags) == 1 && res.Diags[0].Kind == "library-module" && res.Diags[0].Path == "testmod"
+		if note == app {
+			t.Errorf("app=%v: library-module note emitted=%v, diags %+v", app, note, res.Diags)
+		}
+	}
+}
