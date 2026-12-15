@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -58,11 +59,20 @@ type Result struct {
 func Build(root string, findings []*report.Finding) *Plan {
 	p := &Plan{Root: root}
 	seen := map[string]bool{}
+	// A removed type takes its methods along, also the ones the report hides
+	// under it, or the build breaks.
+	removedTypes := map[string]bool{}
 	for _, f := range findings {
-		if f.Hidden {
+		if f.Kind == "unused-type" && !f.Hidden && autoFixable(f) {
+			removedTypes[path.Dir(f.Path)+"."+fmt.Sprint(f.Extra["symbol"])] = true
+		}
+	}
+	for _, f := range findings {
+		withType := f.Kind == "unused-method" && removedTypes[path.Dir(f.Path)+"."+fmt.Sprint(f.Extra["receiver"])]
+		if f.Hidden && !withType {
 			continue
 		}
-		if !autoFixable(f) {
+		if !withType && !autoFixable(f) {
 			p.Skipped++
 			continue
 		}
