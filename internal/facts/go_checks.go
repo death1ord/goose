@@ -281,15 +281,31 @@ func (b *builder) creditDirectives() {
 // that were skipped by the active GOOS/GOARCH/build tags so cross-platform
 // helpers in shared files are not falsely reported as dead code.
 func (b *builder) creditInactiveBuildTagFiles() {
-	pkgByDir := map[string]string{}
+	// A directory can hold a package and its external test package, so each
+	// skipped file is matched to a package by its own package clause.
+	pkgsByDir := map[string]map[string]string{} // dir -> package name -> path
 	for path, ff := range b.proj.Files {
 		dir := filepath.Dir(path)
-		if _, ok := pkgByDir[dir]; !ok {
-			pkgByDir[dir] = ff.PkgPath
+		if pkgsByDir[dir] == nil {
+			pkgsByDir[dir] = map[string]string{}
+		}
+		pkgsByDir[dir][ff.PkgName] = ff.PkgPath
+	}
+	// Methods and fields by name, so a selector does not scan every entity.
+	members := map[string][]*Entity{}
+	for _, e := range b.proj.Entities {
+		if e != nil && (e.Kind == KindMethod || e.Kind == KindField) {
+			members[e.Name] = append(members[e.Name], e)
 		}
 	}
 	fset := token.NewFileSet()
-	for dir, pkgPath := range pkgByDir {
+	for dir, pkgs := range pkgsByDir {
+		// Methods and fields match by name in every package of the directory:
+		// an x_test file calls the methods of package x.
+		dirPkgs := map[string]bool{}
+		for _, p := range pkgs {
+			dirPkgs[p] = true
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
@@ -314,12 +330,17 @@ func (b *builder) creditInactiveBuildTagFiles() {
 			if err != nil || parsed == nil {
 				continue
 			}
+			pkgPath := pkgs[parsed.Name.Name] // "" if no loaded file shares its package
+			identPkgs := []string{pkgPath}    // packages a bare identifier can name
 			// Map imported package names to project package paths.
 			importAliases := map[string]string{}
 			for _, imp := range parsed.Imports {
 				ipath, uerr := strconv.Unquote(imp.Path.Value)
 				if uerr != nil {
 					continue
+				}
+				if imp.Name != nil && imp.Name.Name == "." {
+					identPkgs = append(identPkgs, ipath)
 				}
 				alias := defaultImportAlias(ipath)
 				if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
@@ -337,10 +358,14 @@ func (b *builder) creditInactiveBuildTagFiles() {
 						}
 					}
 					if x.Sel != nil {
-						b.creditMethodOrFieldByName(pkgPath, x.Sel.Name, full, inTest)
+						b.creditMethodOrFieldByName(members[x.Sel.Name], dirPkgs, full, inTest)
 					}
 				case *ast.Ident:
-					b.creditSymbolByName(pkgPath, x.Name, full, pkgPath, inTest)
+					for _, p := range identPkgs {
+						if p != "" {
+							b.creditSymbolByName(p, x.Name, full, pkgPath, inTest)
+						}
+					}
 				}
 				return true
 			})
@@ -391,11 +416,11 @@ func (b *builder) creditSymbolByName(targetPkg, name, fromFile, fromPkg string, 
 	}
 }
 
-func (b *builder) creditMethodOrFieldByName(pkgPath, name, fromFile string, fromTest bool) {
-	for k, e := range b.proj.Entities {
-		if e.PkgPath == pkgPath && e.Name == name && (e.Kind == KindMethod || e.Kind == KindField) {
+func (b *builder) creditMethodOrFieldByName(members []*Entity, pkgPaths map[string]bool, fromFile string, fromTest bool) {
+	for _, e := range members {
+		if pkgPaths[e.PkgPath] {
 			b.recordUse(UseSite{
-				Key: k, File: fromFile, PkgPath: pkgPath, Line: 1,
+				Key: e.Key, File: fromFile, PkgPath: e.PkgPath, Line: 1,
 				Kind: "buildtag", FromTest: fromTest, SelfPackage: true,
 			})
 		}
