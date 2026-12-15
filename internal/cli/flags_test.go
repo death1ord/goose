@@ -113,6 +113,19 @@ func TestParseTrendFlagsImplyScore(t *testing.T) {
 	}
 }
 
+func TestParseTagsFlag(t *testing.T) {
+	f, err := Parse([]string{"--tags", "integration, e2e", "--tags=postgres", "dead-code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(f.BuildTags, ",") != "integration,e2e,postgres" {
+		t.Fatalf("build tags = %v", f.BuildTags)
+	}
+	if len(f.Args) != 1 || f.Args[0] != "dead-code" {
+		t.Fatalf("args = %v", f.Args)
+	}
+}
+
 func TestOptionalValueDoesNotSwallowPositional(t *testing.T) {
 	f, err := Parse([]string{"--save-snapshot", "snap.json"})
 	if err != nil {
