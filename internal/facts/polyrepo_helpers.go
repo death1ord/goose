@@ -359,6 +359,39 @@ func isWellKnownStructuralMethod(name string, sig *types.Signature) bool {
 	return false
 }
 
+const gormV1Path = "github.com/jinzhu/gorm"
+
+// gormV1Hooks are the model methods gorm v1 looks up with
+// reflect.Value.MethodByName around create, update, delete and query.
+var gormV1Hooks = map[string]bool{
+	"BeforeSave": true, "BeforeCreate": true, "AfterCreate": true, "AfterSave": true,
+	"BeforeUpdate": true, "AfterUpdate": true, "BeforeDelete": true, "AfterDelete": true,
+	"AfterFind": true,
+}
+
+// isGormV1Hook reports whether name and sig match a hook gorm v1 calls: one of
+// gormV1Hooks with no parameter or a *gorm.Scope or *gorm.DB, returning
+// nothing or an error.
+func isGormV1Hook(name string, sig *types.Signature) bool {
+	params, results := sig.Params(), sig.Results()
+	if !gormV1Hooks[name] || params.Len() > 1 || results.Len() > 1 ||
+		(results.Len() == 1 && !isErrorType(results.At(0).Type())) {
+		return false
+	}
+	if params.Len() == 0 {
+		return true
+	}
+	ptr, ok := params.At(0).Type().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != gormV1Path {
+		return false
+	}
+	return named.Obj().Name() == "Scope" || named.Obj().Name() == "DB"
+}
+
 // matchSortInterface checks whether mset satisfies sort.Interface (Len/Less/Swap).
 func matchSortInterface(mset *types.MethodSet) bool {
 	if mset == nil {
