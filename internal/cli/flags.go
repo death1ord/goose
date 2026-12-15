@@ -89,6 +89,7 @@ type Global struct {
 	MaxFileSizeMB  float64
 	MaxFileSizeSet bool
 	BuildTags      []string
+	Consumers      []string
 	Threads        int
 	NoCache        bool
 	Performance    bool
@@ -205,6 +206,7 @@ var (
 		"--baseline-base": func(f *Flags, v string) error { f.BaselineBase = v; return nil },
 		"--group-by":      func(f *Flags, v string) error { f.GroupBy = v; return nil },
 		"--tags":          func(f *Flags, v string) error { f.BuildTags = appendCommaList(f.BuildTags, v); return nil },
+		"--consumers":     func(f *Flags, v string) error { f.Consumers = appendCommaList(f.Consumers, v); return nil },
 		"--max-file-size": func(f *Flags, v string) error {
 			n, err := strconv.ParseFloat(v, 64)
 			if err != nil || n < 0 {
