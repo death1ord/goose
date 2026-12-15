@@ -135,7 +135,7 @@ func resolveCacheDir(cfg *config.Config) string {
 	return filepath.Join(os.TempDir(), "goose-cache-v1")
 }
 
-func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, error) {
+func computeCacheKey(dir string, tests bool, maxFileSizeMB float64, buildTags ...string) (string, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
@@ -153,7 +153,7 @@ func computeCacheKey(dir string, tests bool, maxFileSizeMB float64) (string, err
 	if err != nil {
 		return "", err
 	}
-	return hashCacheDigest(absDir, tests, maxFileSizeMB, gitFps, vendorMeta, files)
+	return hashCacheDigest(absDir, tests, maxFileSizeMB, buildTags, gitFps, vendorMeta, files)
 }
 
 func collectCacheRoots(mod loader.Module) (map[string]bool, []string) {
@@ -330,12 +330,12 @@ func collectGitDirs(absDir string, mod loader.Module, extraRoots []string) []str
 	return append(gitDirs, extraRoots...)
 }
 
-func hashCacheDigest(absDir string, tests bool, maxFileSizeMB float64, gitFps, vendorMeta, files []string) (string, error) {
+func hashCacheDigest(absDir string, tests bool, maxFileSizeMB float64, buildTags, gitFps, vendorMeta, files []string) (string, error) {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00%v\x00",
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00%v\x00%s\x00",
 		cacheSchemaVersion, binarySelfFingerprint(), goBinaryFingerprint(),
 		runtime.Version(), runtime.GOOS, runtime.GOARCH,
-		absDir, tests, maxFileSizeMB)
+		absDir, tests, maxFileSizeMB, strings.Join(buildTags, ","))
 	for _, k := range toolchainEnvKeys {
 		fmt.Fprintf(h, "%s=%s\x00", k, os.Getenv(k))
 	}
