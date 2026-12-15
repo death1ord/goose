@@ -21,6 +21,12 @@ func TestRuleSeverityDefaults(t *testing.T) {
 	if got := c.RuleSeverity("not-a-real-rule", ""); got != Warn {
 		t.Errorf("unknown rule default = %v, want warn", got)
 	}
+	// Complexity ceilings warn by default; failing CI on them is opt-in.
+	for _, rule := range []string{"complexity-cyclomatic", "complexity-cognitive", "complexity-crap"} {
+		if got := c.RuleSeverity(rule, ""); got != Warn {
+			t.Errorf("%s default = %v, want warn", rule, got)
+		}
+	}
 }
 
 func TestRuleSeverityAlias(t *testing.T) {
