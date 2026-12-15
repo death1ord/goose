@@ -203,6 +203,9 @@ func buildRunContext(ctx context.Context, f *Flags, syntaxOnly bool) (*engine.Co
 	if f.Polyrepo {
 		cfg.Polyrepo = true
 	}
+	if len(f.Consumers) > 0 {
+		cfg.Consumers = f.Consumers
+	}
 	cfg.NoCache = f.NoCache
 	tests := !cfg.ProdFor("dead-code") || !f.Production
 	var ec *engine.Context
@@ -2092,6 +2095,7 @@ Run 'goose <command> --help' for command flags. Global flags:
   --changed-since       git ref scope       --baseline    compare to baseline
   --pprof               pprof profile(s)    --cpu-profile / --mem-profile
   --production          drop test files     --polyrepo    hybrid library+cmd roots
+  --consumers           dirs of modules that import this one (their names are the public API)
   --all                 run all 4 engines`)
 }
 
