@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"golang.org/x/tools/go/packages"
 	"goose/internal/loader"
 )
 
@@ -131,5 +132,44 @@ func TestGoWorkWithoutRootModAndFlags(t *testing.T) {
 	}
 	if mOff.WorkFile != "" || len(mOff.Workspaces) != 0 {
 		t.Errorf("expected GOWORK=off to disable workspace detection, got WorkFile=%q Workspaces=%v", mOff.WorkFile, mOff.Workspaces)
+	}
+}
+
+func TestLoadTakesDependencyTypesFromExportData(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":  "module testmod\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"flag\"\n\nfunc main() { flag.Parse() }\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("loader.Load failed: %v", err)
+	}
+	if len(ld.Pkgs) != 1 || len(ld.Pkgs[0].Syntax) == 0 || ld.Pkgs[0].TypesInfo == nil {
+		t.Fatalf("expected one project package with syntax and types info, got %d packages", len(ld.Pkgs))
+	}
+	var fmtPkg *packages.Package
+	packages.Visit(ld.Pkgs, nil, func(p *packages.Package) {
+		if p == ld.Pkgs[0] {
+			return
+		}
+		if len(p.Syntax) > 0 {
+			t.Errorf("dependency %s was parsed from source", p.PkgPath)
+		}
+		if p.PkgPath == "fmt" {
+			fmtPkg = p
+		}
+	})
+	if fmtPkg == nil {
+		t.Fatal("fmt missing from the import closure of flag")
+	}
+	// fmt is imported only through flag, so its export data was never read.
+	if tp := ld.CompleteTypes(fmtPkg); tp == nil || !tp.Complete() || tp.Scope().Lookup("Stringer") == nil {
+		t.Errorf("CompleteTypes(fmt) did not load fmt.Stringer")
 	}
 }
