@@ -58,6 +58,8 @@ type Loaded struct {
 	// uses still count (nothing is falsely dead) but their declarations are
 	// not analyzed; callers surface them as workspace diagnostics.
 	SkippedFiles []SkippedFile
+
+	typesByPath map[string]*types.Package
 }
 
 // SkippedFile is one size-guard exclusion.
@@ -645,11 +647,34 @@ func resolveSyntaxPkgPath(dir, absRoot string, mod Module, wsMods map[string]Mod
 
 // CompleteTypes returns p.Types with every declaration of p present. Load
 // reads export data only for the project's direct imports, so an indirect
-// dependency holds just the objects those imports mention. Reading p's own
-// export data into the loaded packages fills it in and keeps object identity.
+// dependency may hold only the objects those imports mention (or nil if no
+// direct import's export data referenced it). Reading p's own export data into
+// a shared package view fills it in while preserving object identity.
 func (l *Loaded) CompleteTypes(p *packages.Package) *types.Package {
-	if p.Types == nil || p.Types.Complete() || p.ExportFile == "" {
+	if p == nil {
+		return nil
+	}
+	if p.Types != nil && p.Types.Complete() {
 		return p.Types
+	}
+	if p.ExportFile == "" {
+		return p.Types
+	}
+	if l.typesByPath == nil {
+		l.typesByPath = map[string]*types.Package{}
+		packages.Visit(l.Pkgs, func(q *packages.Package) bool {
+			if q.Types != nil {
+				prev := l.typesByPath[q.PkgPath]
+				if prev == nil || (!prev.Complete() && q.Types.Complete()) {
+					l.typesByPath[q.PkgPath] = q.Types
+				}
+			}
+			return true
+		}, nil)
+	}
+	if existing := l.typesByPath[p.PkgPath]; existing != nil && existing.Complete() {
+		p.Types = existing
+		return existing
 	}
 	f, err := os.Open(p.ExportFile)
 	if err != nil {
@@ -660,14 +685,11 @@ func (l *Loaded) CompleteTypes(p *packages.Package) *types.Package {
 	if err != nil {
 		return p.Types
 	}
-	view := map[string]*types.Package{}
-	packages.Visit([]*packages.Package{p}, func(q *packages.Package) bool {
-		if q.Types != nil {
-			view[q.PkgPath] = q.Types
-		}
-		return true
-	}, nil)
-	_, _ = gcexportdata.Read(r, l.Fset, view, p.PkgPath)
+	tp, err := gcexportdata.Read(r, l.Fset, l.typesByPath, p.PkgPath)
+	if err == nil && tp != nil {
+		p.Types = tp
+		l.typesByPath[p.PkgPath] = tp
+	}
 	return p.Types
 }
 

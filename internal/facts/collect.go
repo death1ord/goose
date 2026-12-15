@@ -934,18 +934,20 @@ func resolveStdInterfaces(pkgs []*packages.Package, complete func(*packages.Pack
 			return
 		}
 		seen[p.PkgPath] = true
-		if p.Types != nil {
-			for _, spec := range stdInterfaces {
-				if spec.pkg != p.PkgPath {
-					continue
-				}
-				obj := complete(p).Scope().Lookup(spec.name)
-				if obj == nil {
-					continue
-				}
-				if it, ok := obj.Type().Underlying().(*types.Interface); ok {
-					out[spec.pkg+"."+spec.name] = it
-				}
+		for _, spec := range stdInterfaces {
+			if spec.pkg != p.PkgPath {
+				continue
+			}
+			tp := complete(p)
+			if tp == nil {
+				continue
+			}
+			obj := tp.Scope().Lookup(spec.name)
+			if obj == nil {
+				continue
+			}
+			if it, ok := obj.Type().Underlying().(*types.Interface); ok {
+				out[spec.pkg+"."+spec.name] = it
 			}
 		}
 		for _, dep := range p.Imports {
