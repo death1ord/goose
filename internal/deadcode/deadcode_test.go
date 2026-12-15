@@ -1530,3 +1530,125 @@ func main() { fmt.Println(server.Run(), server.Name(server.Record{})) }
 		t.Errorf("unused-field = %q, want %q", got, want)
 	}
 }
+
+func TestMethodsSatisfyingDependencyInterfaces(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":     "module testmod\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => ./ext\n",
+		"ext/go.mod": "module example.com/ext\n\ngo 1.24\n",
+		"ext/ext.go": `package ext
+
+type Matcher interface {
+	Matches(x any) bool
+	Describe() string
+}
+
+func Expect(m Matcher, x any) bool { return m.Matches(x) && m.Describe() != "" }
+`,
+		"client/client.go": `package client
+
+import (
+	"flag"
+	"fmt"
+	"net/http"
+
+	"example.com/ext"
+)
+
+type Client struct {
+	HTTP *http.Client
+	next http.RoundTripper
+}
+
+func New() *Client {
+	c := &Client{next: http.DefaultTransport}
+	c.HTTP = &http.Client{Transport: c}
+	return c
+}
+
+func (c *Client) RoundTrip(r *http.Request) (*http.Response, error) { return c.next.RoundTrip(r) }
+
+type ListFlag []string
+
+func (l *ListFlag) String() string     { return fmt.Sprint(*l) }
+func (l *ListFlag) Set(v string) error { *l = append(*l, v); return nil }
+
+func RegisterFlags(fs *flag.FlagSet, l *ListFlag) { fs.Var(l, "tag", "repeatable tag") }
+
+type IsOne struct{}
+
+func (IsOne) Matches(x any) bool { return x == 1 }
+func (IsOne) Describe() string   { return "is one" }
+func (IsOne) NeverUsed()         {}
+
+func NewMatcher() ext.Matcher { return IsOne{} }
+`,
+		"client/client_test.go": `package client
+
+import (
+	"testing"
+
+	"example.com/ext"
+)
+
+// Test-only method attached to a non-test type implementing fmt.Stringer.
+func (IsOne) String() string { return "is-one" }
+
+type even struct{}
+
+func (even) Matches(x any) bool { n, ok := x.(int); return ok && n%2 == 0 }
+func (even) Describe() string   { return "even" }
+func (even) String() string     { return "even matcher" }
+
+func TestEven(t *testing.T) {
+	t.Log(even{}, IsOne{})
+	if !ext.Expect(even{}, 2) {
+		t.Fatal("2 should match")
+	}
+}
+`,
+		"main.go": `package main
+
+import (
+	"flag"
+	"fmt"
+
+	"example.com/ext"
+	"testmod/client"
+)
+
+func main() {
+	var tags client.ListFlag
+	client.RegisterFlags(flag.CommandLine, &tags)
+	c := client.New()
+	fmt.Println(c.HTTP != nil, ext.Expect(client.NewMatcher(), 1))
+}
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doc, _ := runAnalysis(t, dir)
+
+	var unusedMethods []string
+	for _, f := range doc.Visible() {
+		if f.Kind == "unused-method" {
+			unusedMethods = append(unusedMethods, f.Path+":"+f.Extra["receiver"].(string)+"."+f.Extra["symbol"].(string))
+		}
+	}
+	// http.RoundTripper, flag.Value and ext.Matcher are declared outside the
+	// module; even is declared in a _test.go file, and IsOne.String is a
+	// test-only method on a non-test type. Only NeverUsed is dead.
+	if len(unusedMethods) != 1 || unusedMethods[0] != "client/client.go:IsOne.NeverUsed" {
+		t.Errorf("expected only IsOne.NeverUsed as unused-method, got %v", unusedMethods)
+	}
+}
