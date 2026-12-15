@@ -131,7 +131,7 @@ func (g *Graph) EntryPackages(cfg *config.Config) []string {
 // do not disable library detection. Other modules import a library's API, so
 // these packages are entry roots unless publicPackages is explicitly set.
 func (g *Graph) LibraryModules(cfg *config.Config) map[string][]string {
-	if cfg != nil && len(cfg.PublicPackages) > 0 {
+	if cfg != nil && (len(cfg.PublicPackages) > 0 || len(cfg.Consumers) > 0) {
 		return nil
 	}
 	mods := []string{g.Pkg.Module.Path}
@@ -208,10 +208,10 @@ func isCmdOrAuxiliaryPkg(mod, pkg string) bool {
 	return rel == "cmd" || strings.HasPrefix(rel, "cmd/")
 }
 
-// ReachablePackages returns the transitive import closure from the roots.
-// With tests, every package that has a _test.go file is a root too: go test
-// runs it.
-func (g *Graph) ReachablePackages(cfg *config.Config, tests bool) map[string]bool {
+// ReachablePackages returns the transitive import closure from the roots and
+// extra. With tests, every package that has a _test.go file is a root too: go
+// test runs it.
+func (g *Graph) ReachablePackages(cfg *config.Config, tests bool, extra ...string) map[string]bool {
 	reached := map[string]bool{}
 	var stack []string
 	push := func(pkg string) {
@@ -220,7 +220,7 @@ func (g *Graph) ReachablePackages(cfg *config.Config, tests bool) map[string]boo
 			stack = append(stack, pkg)
 		}
 	}
-	for _, pkg := range g.EntryPackages(cfg) {
+	for _, pkg := range append(g.EntryPackages(cfg), extra...) {
 		push(pkg)
 	}
 	edges := g.NonTestImports
