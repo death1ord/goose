@@ -289,6 +289,7 @@ type ModuleInfo struct {
 	Path              string
 	Dir               string
 	Requires          []string
+	IndirectRequires  []string
 	Replaces          []string
 	Tools             []string
 	TransitiveModules []string
