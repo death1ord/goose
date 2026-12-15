@@ -192,6 +192,10 @@ func TestApplyKeepsEditsThatStillBuild(t *testing.T) {
 	if len(res.Reverted) != 1 || filepath.Base(res.Reverted[0]) != "keep.go" {
 		t.Errorf("reverted = %v, want [keep.go]", res.Reverted)
 	}
+	if res.AutoFixes != 1 || res.Edits != 1 || len(res.Targets) != 1 {
+		t.Errorf("expected remaining applied plan counts to exclude reverted keep.go, got autoFixes=%d edits=%d targets=%d",
+			res.AutoFixes, res.Edits, len(res.Targets))
+	}
 	if !containsStr(res.BuildErr, "undefined: keep") {
 		t.Errorf("build error should explain the rollback, got:\n%s", res.BuildErr)
 	}
@@ -201,6 +205,33 @@ func TestApplyKeepsEditsThatStillBuild(t *testing.T) {
 	after, _ := os.ReadFile(filepath.Join(dir, "dead.go"))
 	if containsStr(string(after), "dead()") || !containsStr(string(after), "live()") {
 		t.Errorf("dead() should be gone and live() kept:\n%s", after)
+	}
+}
+
+func TestApplyForwardsBuildTagsToVerification(t *testing.T) {
+	dir := t.TempDir()
+	lib := "package lib\n\nfunc helper() int { return 1 }\n"
+	taggedTest := "//go:build integration\n\npackage lib\n\nimport \"testing\"\n\nfunc TestTagged(t *testing.T) { _ = helper() }\n"
+	file := filepath.Join(dir, "lib.go")
+	os.WriteFile(file, []byte(lib), 0o644)
+	os.WriteFile(filepath.Join(dir, "lib_integration_test.go"), []byte(taggedTest), 0o644)
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fixtags\n\ngo 1.24\n"), 0o644)
+
+	plan := Build(dir, []*report.Finding{{
+		Kind: "unused-unexported", Path: "lib.go", Line: 3,
+		Extra:   map[string]any{"symbol": "helper"},
+		Actions: []report.Action{{Type: "remove-dead-code", AutoFixable: true}},
+	}})
+	plan.BuildTags = []string{"integration"}
+	res := plan.Apply(dir)
+	if res.BuildOK || !res.RolledBack {
+		t.Fatalf("expected build-tagged test failure to trigger rollback, got buildOK=%v rolledBack=%v", res.BuildOK, res.RolledBack)
+	}
+	if after, _ := os.ReadFile(file); string(after) != lib {
+		t.Errorf("file not restored:\n%s", after)
+	}
+	if !containsStr(res.BuildErr, "undefined: helper") {
+		t.Errorf("build error should name tagged test failure, got:\n%s", res.BuildErr)
 	}
 }
 

@@ -863,6 +863,7 @@ func runFix(ctx context.Context, f *Flags) int {
 		IncludeEntryExports: f.IncludeEntryExports || cfg.IncludeEntryExports,
 	})
 	plan := goosefix.Build(cfg.Root, doc.Findings)
+	plan.BuildTags = cfg.BuildTags
 
 	if dryRun {
 		writeOutput(f, fixJSON(plan, true, nil))

@@ -33,7 +33,8 @@ type Target struct {
 
 // Plan is the outcome of a dry run: every planned edit, grouped and counted.
 type Plan struct {
-	Root      string // module root, so renderers can print relative paths
+	Root      string   // module root, so renderers can print relative paths
+	BuildTags []string // build tags forwarded to go build / go list during verification
 	Targets   []Target
 	Files     []string // absolute file paths that would be deleted
 	ModTidy   []string // go.mod require entries to drop
@@ -177,7 +178,7 @@ func (p *Plan) Apply(root string) *Result {
 	}
 
 	// 3. Apply everything and verify the module and its tests still build.
-	err := try(root, changes)
+	err := try(root, p.BuildTags, changes)
 	if err == nil {
 		res.BuildOK = true
 		return res
@@ -186,10 +187,11 @@ func (p *Plan) Apply(root string) *Result {
 
 	// 4. One bad edit should not cost the others: when the module builds
 	// without the edits, bisect them and roll back only the files that fail.
-	if len(changes) > 1 && try(root, nil) == nil {
+	if len(changes) > 1 && try(root, p.BuildTags, nil) == nil {
 		res.BuildErr = ""
-		res.bisect(root, changes, err)
+		res.bisect(root, p.BuildTags, changes, err)
 		if len(res.Reverted) < len(changes) {
+			res.pruneReverted(root)
 			res.BuildOK = true
 			return res
 		}
@@ -231,14 +233,14 @@ func restore(changes []change) {
 
 // try applies changes on top of the edits kept so far and verifies the build.
 // On failure it restores them and returns the write or compiler error.
-func try(root string, changes []change) error {
+func try(root string, buildTags []string, changes []change) error {
 	for _, c := range changes {
 		if err := c.apply(); err != nil {
 			restore(changes)
 			return err
 		}
 	}
-	if err := buildModule(root); err != nil {
+	if err := buildModule(root, buildTags); err != nil {
 		restore(changes)
 		return err
 	}
@@ -248,7 +250,7 @@ func try(root string, changes []change) error {
 // bisect takes rolled-back changes that failed the build with err, keeps each
 // half that builds on top of the edits kept so far, and recurses into a half
 // that fails until it reaches the single files that break the build.
-func (r *Result) bisect(root string, changes []change, err error) {
+func (r *Result) bisect(root string, buildTags []string, changes []change, err error) {
 	if len(changes) == 1 {
 		r.Reverted = append(r.Reverted, changes[0].file)
 		if r.BuildErr != "" {
@@ -258,14 +260,46 @@ func (r *Result) bisect(root string, changes []change, err error) {
 		return
 	}
 	mid := len(changes) / 2
-	if lerr := try(root, changes[:mid]); lerr != nil {
-		r.bisect(root, changes[:mid], lerr)
-		if err = try(root, changes[mid:]); err == nil {
+	if lerr := try(root, buildTags, changes[:mid]); lerr != nil {
+		r.bisect(root, buildTags, changes[:mid], lerr)
+		if err = try(root, buildTags, changes[mid:]); err == nil {
 			return
 		}
 	}
 	// The right half fails: as just tried, or with err when the left half built.
-	r.bisect(root, changes[mid:], err)
+	r.bisect(root, buildTags, changes[mid:], err)
+}
+
+// pruneReverted updates Plan's lists and summary counts after bisect rolls back
+// a subset of files so callers see only the edits that remained applied.
+func (r *Result) pruneReverted(root string) {
+	reverted := make(map[string]bool, len(r.Reverted))
+	for _, f := range r.Reverted {
+		reverted[f] = true
+	}
+	var keptTargets []Target
+	editedFiles := map[string]bool{}
+	for _, t := range r.Targets {
+		if !reverted[t.File] {
+			keptTargets = append(keptTargets, t)
+			editedFiles[t.File] = true
+		}
+	}
+	r.Targets = keptTargets
+	var keptFiles []string
+	for _, f := range r.Files {
+		if !reverted[f] {
+			keptFiles = append(keptFiles, f)
+		}
+	}
+	r.Files = keptFiles
+	if reverted[filepath.Join(root, "go.mod")] {
+		r.ModTidy = nil
+	} else if len(r.ModTidy) > 0 {
+		editedFiles[filepath.Join(root, "go.mod")] = true
+	}
+	r.Edits = len(editedFiles)
+	r.AutoFixes = len(r.Targets) + len(r.Files) + len(r.ModTidy)
 }
 
 // rollback restores every changed file and recreates deleted ones.
@@ -537,15 +571,23 @@ func collapseBlanks(lines []string) []string {
 // tests with go list -test -export, which neither runs them (as go test runs
 // TestMain) nor fails on vet findings (as go vet does). The error carries the
 // compiler output.
-func buildModule(root string) error {
+func buildModule(root string, buildTags []string) error {
 	pats := []string{"./..."}
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
 		if workArgs := workspaceBuildPatterns(root); len(workArgs) > 0 {
 			pats = workArgs
 		}
 	}
-	for _, args := range [][]string{{"build"}, {"list", "-test", "-export"}} {
-		cmd := exec.Command("go", append(args, pats...)...)
+	var tagArgs []string
+	if len(buildTags) > 0 {
+		tagArgs = []string{"-tags", strings.Join(buildTags, ",")}
+	}
+	for _, base := range [][]string{{"build"}, {"list", "-test", "-export"}} {
+		args := make([]string, 0, len(base)+len(tagArgs)+len(pats))
+		args = append(args, base...)
+		args = append(args, tagArgs...)
+		args = append(args, pats...)
+		cmd := exec.Command("go", args...)
 		cmd.Dir = root
 		var buf strings.Builder
 		cmd.Stderr = &buf // go list prints package paths on stdout; errors go to stderr
