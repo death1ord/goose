@@ -780,11 +780,11 @@ var stdInterfaces = []struct{ pkg, name string }{
 
 // creditStdlibInterfaces credits the methods a live project type uses to
 // satisfy a standard-library interface such as json.Marshaler or fmt.Stringer.
-// Dependency packages are not in ld.Pkgs; they hang off the ImportMap of each
+// Dependency packages are not in ld.Pkgs; they hang off the Imports of each
 // loaded package, so the lookup walks that closure.
 func (b *builder) creditStdlibInterfaces() {
 	want := map[string]*types.Interface{}
-	for key, it := range resolveStdInterfaces(b.allTypesPackages()) {
+	for key, it := range resolveStdInterfaces(b.allTypesPackages(), b.ld.CompleteTypes) {
 		want[key] = it
 	}
 	if errObj := types.Universe.Lookup("error"); errObj != nil {
@@ -923,8 +923,9 @@ func (b *builder) collectInstantiatedTypes() (concretes map[Key][]types.Type, if
 }
 
 // resolveStdInterfaces finds each wanted well-known interface inside any of
-// the given loaded packages and keys it by "pkgpath.Name".
-func resolveStdInterfaces(pkgs []*packages.Package) map[string]*types.Interface {
+// the given loaded packages and keys it by "pkgpath.Name". complete fills in
+// a dependency that export data loaded only partially.
+func resolveStdInterfaces(pkgs []*packages.Package, complete func(*packages.Package) *types.Package) map[string]*types.Interface {
 	out := map[string]*types.Interface{}
 	seen := map[string]bool{}
 	var walk func(p *packages.Package)
@@ -938,7 +939,7 @@ func resolveStdInterfaces(pkgs []*packages.Package) map[string]*types.Interface 
 				if spec.pkg != p.PkgPath {
 					continue
 				}
-				obj := p.Types.Scope().Lookup(spec.name)
+				obj := complete(p).Scope().Lookup(spec.name)
 				if obj == nil {
 					continue
 				}
