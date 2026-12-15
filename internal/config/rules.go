@@ -24,6 +24,7 @@ var ruleDefaults = map[string]Severity{
 	"unused-dependencies":       Error, // required in go.mod, never imported
 	"unused-test-dependencies":  Off,   // Go's go.mod has no devDependencies; opt-in for --production auditing
 	"unlisted-dependencies":     Error, // imported but absent from go.mod requires
+	"indirect-dependencies":     Warn,  // imported but required only as // indirect
 	"unresolved-imports":        Error, // imports go list cannot resolve
 	"duplicate-exports":         Off,   // Go commonly exports the same name from many packages
 	"private-type-leaks":        Off,   // exported API exposing an unexported type
