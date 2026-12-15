@@ -452,6 +452,57 @@ func One() int { return 1 }
 	}
 }
 
+func TestReplaceDirectivesAreNotRequirements(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": `module testmod
+
+go 1.24
+
+require example.com/local v0.0.0
+
+require example.com/pinned v1.0.0 // indirect
+
+// Pin a transitive dependency.
+replace example.com/pinned => example.com/pinned v1.0.1
+
+replace example.com/local => ./local
+`,
+		"main.go": `package main
+
+func main() {}
+`,
+		"local/go.mod":   "module example.com/local\n\ngo 1.24\n",
+		"local/local.go": "package local\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	doc, _ := runAnalysis(t, dir)
+	var local *report.Finding
+	for _, f := range doc.Findings {
+		switch f.Extra["package_name"] {
+		case "example.com/pinned":
+			t.Errorf("replace of an indirect dependency reported as %s", f.Kind)
+		case "example.com/local":
+			local = f
+		}
+	}
+	if local == nil || local.Kind != "unused-dependency" {
+		t.Fatalf("expected unused-dependency for example.com/local, got %+v", local)
+	}
+	for _, act := range local.Actions {
+		if act.AutoFixable {
+			t.Errorf("auto-fix offered for a replaced module: %+v", act)
+		}
+	}
+}
+
 func TestTransitiveCallGraphDeadCycles(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")
