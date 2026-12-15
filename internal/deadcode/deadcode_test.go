@@ -1258,10 +1258,11 @@ func TestLibraryModuleKeepsPublicAPI(t *testing.T) {
 	}
 	for _, app := range []bool{false, true} {
 		dir := t.TempDir()
+		// strutil intentionally has no _test.go so reachability depends on
+		// library-module detection rather than test-package roots.
 		files := map[string]string{
 			"go.mod":                    "module testmod\n\ngo 1.24\n",
 			"strutil/strutil.go":        "package strutil\n\nfunc Reverse(s string) string { return s }\n",
-			"strutil/strutil_test.go":   "package strutil\n\nimport \"testing\"\n\nfunc TestReverse(t *testing.T) { _ = Reverse(\"a\") }\n",
 			"internal/unused/unused.go": "package unused\n\nfunc Helper() int { return 1 }\n",
 		}
 		if app {
