@@ -6,8 +6,10 @@ import (
 	"go/types"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/death1ord/goose/internal/loader"
@@ -65,76 +67,126 @@ func BuildStreaming(ld *loader.Loaded) *Project {
 	b.instCollected = true
 	b.reflectScanned = true
 
-	ordered := ld.OrderedProjectPackages()
+	waves := ld.OrderedProjectWaves()
 	needVariantTypes := map[*packages.Package]bool{}
-	for _, p := range ordered {
-		for _, dep := range p.Imports {
-			if loader.IsTestVariant(dep) {
-				needVariantTypes[dep] = true
+	for _, wave := range waves {
+		for _, p := range wave {
+			for _, dep := range p.Imports {
+				if loader.IsTestVariant(dep) {
+					needVariantTypes[dep] = true
+				}
 			}
 		}
 	}
 
+	batchSize := runtime.NumCPU()
+	if batchSize > 4 {
+		batchSize = 4
+	}
+	if batchSize < 1 {
+		batchSize = 1
+	}
+
+	type checkedPkg struct {
+		pkg    *packages.Package
+		syntax []*ast.File
+		paths  []string
+		srcs   [][]byte
+		info   *types.Info
+		tpkg   *types.Package
+	}
+
 	processed := map[string]bool{}
-	for _, pkg := range ordered {
-		syntax, paths, srcs, info, tpkg := ld.CheckPackage(pkg)
-		if len(syntax) == 0 {
-			continue
-		}
-		pkg.TypesInfo = info
-		var entries []*loader.FileEntry
-		for i, f := range syntax {
-			path := paths[i]
-			if path == "" || processed[path] {
-				continue
+	for _, wave := range waves {
+		for start := 0; start < len(wave); start += batchSize {
+			end := start + batchSize
+			if end > len(wave) {
+				end = len(wave)
 			}
-			processed[path] = true
-			skipped := false
-			if meta := ld.Files[path]; meta != nil {
-				skipped = meta.Skipped
+			chunk := wave[start:end]
+			results := make([]checkedPkg, len(chunk))
+			if len(chunk) == 1 {
+				p := chunk[0]
+				syn, paths, srcs, info, tpkg := ld.CheckPackage(p)
+				results[0] = checkedPkg{pkg: p, syntax: syn, paths: paths, srcs: srcs, info: info, tpkg: tpkg}
+			} else {
+				var wg sync.WaitGroup
+				wg.Add(len(chunk))
+				for i, p := range chunk {
+					go func(idx int, pkg *packages.Package) {
+						defer wg.Done()
+						syn, paths, srcs, info, tpkg := ld.CheckPackage(pkg)
+						results[idx] = checkedPkg{pkg: pkg, syntax: syn, paths: paths, srcs: srcs, info: info, tpkg: tpkg}
+					}(i, p)
+				}
+				wg.Wait()
 			}
-			entries = append(entries, &loader.FileEntry{
-				Path:    path,
-				Pkg:     pkg,
-				Syntax:  f,
-				Types:   tpkg,
-				Src:     srcs[i],
-				InTest:  strings.HasSuffix(path, "_test.go"),
-				Skipped: skipped,
-			})
-		}
-		for _, entry := range entries {
-			b.collectFile(entry)
-			entry.Src = nil
-		}
-		if info != nil {
-			for _, entry := range entries {
-				b.collectUses(entry)
-				b.scanReflectCalls(entry)
-			}
-			b.recordInstantiatedTypes(info)
-		}
-		// Release per-package ASTs, source bytes, and TypesInfo immediately.
-		hasTestTypeOrMethod := false
-		for _, entry := range entries {
-			if ff := b.proj.Files[entry.Path]; ff != nil {
-				for _, key := range ff.Entities {
-					ent := b.proj.Entities[key]
-					if ent != nil && (ent.Kind == KindType || ent.Kind == KindInterface || ent.Kind == KindMethod) {
-						hasTestTypeOrMethod = true
+
+			for i := range results {
+				cp := &results[i]
+				pkg := cp.pkg
+				if len(cp.syntax) == 0 {
+					continue
+				}
+				pkg.TypesInfo = cp.info
+				var entries []*loader.FileEntry
+				for j, f := range cp.syntax {
+					path := cp.paths[j]
+					if path == "" || processed[path] {
+						continue
 					}
-					clearEntityAST(ent)
+					processed[path] = true
+					skipped := false
+					if meta := ld.Files[path]; meta != nil {
+						skipped = meta.Skipped
+					}
+					entries = append(entries, &loader.FileEntry{
+						Path:    path,
+						Pkg:     pkg,
+						Syntax:  f,
+						Types:   cp.tpkg,
+						Src:     cp.srcs[j],
+						InTest:  strings.HasSuffix(path, "_test.go"),
+						Skipped: skipped,
+					})
+				}
+				for _, entry := range entries {
+					b.collectFile(entry)
+					entry.Src = nil
+				}
+				if cp.info != nil {
+					for _, entry := range entries {
+						b.collectUses(entry)
+						b.scanReflectCalls(entry)
+					}
+					b.recordInstantiatedTypes(cp.info)
+				}
+				// Release per-package ASTs, source bytes, and TypesInfo immediately.
+				hasTestTypeOrMethod := false
+				for _, entry := range entries {
+					if ff := b.proj.Files[entry.Path]; ff != nil {
+						for _, key := range ff.Entities {
+							ent := b.proj.Entities[key]
+							if ent != nil && (ent.Kind == KindType || ent.Kind == KindInterface || ent.Kind == KindMethod) {
+								hasTestTypeOrMethod = true
+							}
+							clearEntityAST(ent)
+						}
+					}
+					entry.Syntax = nil
+					entry.Src = nil
+					entry.Pkg = nil
+					entry.Types = nil
+				}
+				pkg.TypesInfo = nil
+				pkg.Syntax = nil
+				cp.syntax = nil
+				cp.srcs = nil
+				cp.info = nil
+				if loader.IsTestVariant(pkg) && !hasTestTypeOrMethod && !needVariantTypes[pkg] {
+					pkg.Types = nil
 				}
 			}
-			entry.Syntax = nil
-			entry.Src = nil
-			entry.Pkg = nil
-			entry.Types = nil
-		}
-		pkg.TypesInfo = nil
-		pkg.Syntax = nil
-		if loader.IsTestVariant(pkg) && !hasTestTypeOrMethod && !needVariantTypes[pkg] {
-			pkg.Types = nil
 		}
 	}
 	b.finish()

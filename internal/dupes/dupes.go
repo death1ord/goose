@@ -869,22 +869,40 @@ func findMirrors(groups []Group) []MirroredDirs {
 	counts := map[pair]map[string]int{}
 	lines := map[pair]int{}
 	for _, g := range groups {
-		for i := 0; i < len(g.Instances); i++ {
-			for j := i + 1; j < len(g.Instances); j++ {
-				a, b := g.Instances[i], g.Instances[j]
-				da, db := path.Dir(a.Path), path.Dir(b.Path)
-				if da == db || path.Base(a.Path) != path.Base(b.Path) {
-					continue
+		// Group instances by basename and count per directory so only
+		// matching basenames pair up (O(K) path splits instead of O(K^2)).
+		byBase := map[string]map[string]int{}
+		for _, in := range g.Instances {
+			base := path.Base(in.Path)
+			dir := path.Dir(in.Path)
+			dm := byBase[base]
+			if dm == nil {
+				dm = map[string]int{}
+				byBase[base] = dm
+			}
+			dm[dir]++
+		}
+		for base, dm := range byBase {
+			if len(dm) < 2 {
+				continue
+			}
+			dirs := make([]string, 0, len(dm))
+			for d := range dm {
+				dirs = append(dirs, d)
+			}
+			sort.Strings(dirs)
+			for i := 0; i < len(dirs); i++ {
+				da := dirs[i]
+				ca := dm[da]
+				for j := i + 1; j < len(dirs); j++ {
+					db := dirs[j]
+					pr := pair{da, db}
+					if counts[pr] == nil {
+						counts[pr] = map[string]int{}
+					}
+					counts[pr][base] = g.Lines
+					lines[pr] += ca * dm[db] * g.Lines
 				}
-				if da > db {
-					da, db = db, da
-				}
-				pr := pair{da, db}
-				if counts[pr] == nil {
-					counts[pr] = map[string]int{}
-				}
-				counts[pr][path.Base(a.Path)] = g.Lines
-				lines[pr] += g.Lines
 			}
 		}
 	}
@@ -900,7 +918,15 @@ func findMirrors(groups []Group) []MirroredDirs {
 		sort.Strings(shared)
 		out = append(out, MirroredDirs{DirA: pr.a, DirB: pr.b, SharedFiles: shared, TotalLines: lines[pr]})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].TotalLines > out[j].TotalLines })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TotalLines != out[j].TotalLines {
+			return out[i].TotalLines > out[j].TotalLines
+		}
+		if out[i].DirA != out[j].DirA {
+			return out[i].DirA < out[j].DirA
+		}
+		return out[i].DirB < out[j].DirB
+	})
 	if len(out) > 20 {
 		out = out[:20]
 	}

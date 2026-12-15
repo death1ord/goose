@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"golang.org/x/mod/modfile"
@@ -62,6 +63,7 @@ type Loaded struct {
 	// not analyzed; callers surface them as workspace diagnostics.
 	SkippedFiles []SkippedFile
 
+	mu          sync.Mutex
 	typesByPath map[string]*types.Package
 	exportFset  *token.FileSet
 }
@@ -744,10 +746,11 @@ func IsTestVariant(p *packages.Package) bool {
 	return p != nil && strings.Contains(p.ID, " [") && strings.HasSuffix(p.ID, ".test]")
 }
 
-// OrderedProjectPackages returns project packages (excluding generated .test
-// main binaries) ordered with non-test packages first in topological dependency
-// order, followed by test variants and external _test packages.
-func (l *Loaded) OrderedProjectPackages() []*packages.Package {
+// OrderedProjectWaves partitions project packages into independent dependency
+// waves: every package in wave k depends only on packages in waves < k, so
+// packages within a wave can be parsed and type-checked concurrently in small
+// bounded batches without cross-package races.
+func (l *Loaded) OrderedProjectWaves() [][]*packages.Package {
 	var nonTest, inPkgTests, extTests []*packages.Package
 	byPath := map[string]*packages.Package{}
 	for _, p := range l.Pkgs {
@@ -771,49 +774,98 @@ func (l *Loaded) OrderedProjectPackages() []*packages.Package {
 	sort.Slice(inPkgTests, func(i, j int) bool { return inPkgTests[i].ID < inPkgTests[j].ID })
 	sort.Slice(extTests, func(i, j int) bool { return extTests[i].ID < extTests[j].ID })
 
-	var ordered []*packages.Package
-	state := map[*packages.Package]int{} // 0=unvisited, 1=visiting, 2=done
-	var visit func(p *packages.Package)
-	visit = func(p *packages.Package) {
-		if state[p] != 0 {
-			return
+	// Compute topological wave depth by memoized DFS. Because nonTest is
+	// already sorted by ID, bucketing into waves preserves deterministic order
+	// with O(V+E) work and no sorting inside loops.
+	depth := make(map[*packages.Package]int, len(nonTest))
+	state := make(map[*packages.Package]int, len(nonTest)) // 0=unvisited, 1=visiting, 2=done, 3=cyclic
+	maxDepth := -1
+	var computeDepth func(p *packages.Package) (int, bool)
+	computeDepth = func(p *packages.Package) (int, bool) {
+		switch state[p] {
+		case 2:
+			return depth[p], false
+		case 1, 3:
+			return 0, true
 		}
 		state[p] = 1
-		var deps []*packages.Package
+		d := 0
 		for _, dep := range p.Imports {
-			if dp := byPath[dep.PkgPath]; dp != nil && dp != p {
-				deps = append(deps, dp)
+			dp := byPath[dep.PkgPath]
+			if dp == nil || dp == p {
+				continue
+			}
+			dd, cyc := computeDepth(dp)
+			if cyc {
+				state[p] = 3
+				return 0, true
+			}
+			if dd+1 > d {
+				d = dd + 1
 			}
 		}
-		sort.Slice(deps, func(i, j int) bool { return deps[i].ID < deps[j].ID })
-		for _, dp := range deps {
-			visit(dp)
-		}
 		state[p] = 2
-		ordered = append(ordered, p)
+		depth[p] = d
+		if d > maxDepth {
+			maxDepth = d
+		}
+		return d, false
 	}
 	for _, p := range nonTest {
-		visit(p)
+		computeDepth(p)
 	}
-	ordered = append(ordered, inPkgTests...)
-	return append(ordered, extTests...)
+	var waves [][]*packages.Package
+	if maxDepth >= 0 {
+		waves = make([][]*packages.Package, maxDepth+1)
+	}
+	var cyclic []*packages.Package
+	for _, p := range nonTest {
+		if state[p] == 3 {
+			cyclic = append(cyclic, p)
+		} else {
+			waves[depth[p]] = append(waves[depth[p]], p)
+		}
+	}
+	// Compact any empty slots (not expected for DAGs, defensive).
+	out := waves[:0]
+	for _, w := range waves {
+		if len(w) > 0 {
+			out = append(out, w)
+		}
+	}
+	if len(cyclic) > 0 {
+		out = append(out, cyclic)
+	}
+	if len(inPkgTests) > 0 {
+		out = append(out, inPkgTests)
+	}
+	if len(extTests) > 0 {
+		out = append(out, extTests)
+	}
+	return out
 }
 
 // CheckPackage parses and type-checks a single metadata-loaded project package
-// using shared export-data/in-memory dependency types. Callers should discard
-// the returned syntax, srcs, and info immediately after extracting facts so
-// peak memory stays bounded to one package at a time.
+// using shared export-data/in-memory dependency types. Safe for concurrent use
+// across independent packages in the same dependency wave. Callers should
+// discard the returned syntax, srcs, and info immediately after extracting
+// facts so peak memory stays bounded to one small batch at a time.
 func (l *Loaded) CheckPackage(p *packages.Package) (syntax []*ast.File, paths []string, srcs [][]byte, info *types.Info, tpkg *types.Package) {
 	files := p.CompiledGoFiles
 	if len(files) == 0 {
 		files = p.GoFiles
 	}
+	l.mu.Lock()
 	if l.Fset == nil {
 		l.Fset = token.NewFileSet()
 	}
 	if l.exportFset == nil {
 		l.exportFset = token.NewFileSet()
 	}
+	fset := l.Fset
+	l.mu.Unlock()
+
+	var localErrs []string
 	syntax = make([]*ast.File, 0, len(files))
 	paths = make([]string, 0, len(files))
 	srcs = make([][]byte, 0, len(files))
@@ -823,12 +875,12 @@ func (l *Loaded) CheckPackage(p *packages.Package) (syntax []*ast.File, paths []
 		}
 		data, rerr := os.ReadFile(path)
 		if rerr != nil {
-			l.TypeErrors = append(l.TypeErrors, rerr.Error())
+			localErrs = append(localErrs, rerr.Error())
 			continue
 		}
-		f, perr := parser.ParseFile(l.Fset, path, data, parser.ParseComments)
+		f, perr := parser.ParseFile(fset, path, data, parser.ParseComments)
 		if perr != nil {
-			l.TypeErrors = append(l.TypeErrors, perr.Error())
+			localErrs = append(localErrs, perr.Error())
 		}
 		if f == nil {
 			continue
@@ -838,6 +890,11 @@ func (l *Loaded) CheckPackage(p *packages.Package) (syntax []*ast.File, paths []
 		srcs = append(srcs, data)
 	}
 	if len(syntax) == 0 {
+		if len(localErrs) > 0 {
+			l.mu.Lock()
+			l.TypeErrors = append(l.TypeErrors, localErrs...)
+			l.mu.Unlock()
+		}
 		return syntax, paths, srcs, nil, nil
 	}
 	info = &types.Info{
@@ -855,13 +912,18 @@ func (l *Loaded) CheckPackage(p *packages.Package) (syntax []*ast.File, paths []
 		Importer: &metaImporter{loaded: l, pkg: p},
 		Sizes:    sizes,
 		Error: func(err error) {
-			l.TypeErrors = append(l.TypeErrors, err.Error())
+			localErrs = append(localErrs, err.Error())
 		},
 	}
 	if p.Module != nil && p.Module.GoVersion != "" {
 		tcfg.GoVersion = "go" + strings.TrimPrefix(p.Module.GoVersion, "go")
 	}
-	tpkg, _ = tcfg.Check(p.PkgPath, l.Fset, syntax, info)
+	tpkg, _ = tcfg.Check(p.PkgPath, fset, syntax, info)
+
+	l.mu.Lock()
+	if len(localErrs) > 0 {
+		l.TypeErrors = append(l.TypeErrors, localErrs...)
+	}
 	p.Types = tpkg
 	if !IsTestVariant(p) && tpkg != nil {
 		if l.typesByPath == nil {
@@ -869,6 +931,7 @@ func (l *Loaded) CheckPackage(p *packages.Package) (syntax []*ast.File, paths []
 		}
 		l.typesByPath[p.PkgPath] = tpkg
 	}
+	l.mu.Unlock()
 	return syntax, paths, srcs, info, tpkg
 }
 
@@ -876,6 +939,7 @@ type metaImporter struct {
 	loaded     *Loaded
 	pkg        *packages.Package
 	inProgress map[string]bool
+	lockHeld   bool
 }
 
 func (m *metaImporter) Import(path string) (*types.Package, error) {
@@ -883,6 +947,10 @@ func (m *metaImporter) Import(path string) (*types.Package, error) {
 		return types.Unsafe, nil
 	}
 	l := m.loaded
+	if !m.lockHeld {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+	}
 	if l.typesByPath == nil {
 		l.typesByPath = map[string]*types.Package{}
 	}
@@ -903,7 +971,7 @@ func (m *metaImporter) Import(path string) (*types.Package, error) {
 		return existing, nil
 	}
 	if dep != nil && dep.ExportFile != "" {
-		if tp := l.CompleteTypes(dep); tp != nil {
+		if tp := l.completeTypesLocked(dep); tp != nil {
 			return tp, nil
 		}
 	}
@@ -940,7 +1008,7 @@ func (m *metaImporter) Import(path string) (*types.Package, error) {
 					sizes = &types.StdSizes{WordSize: 8, MaxAlign: 8}
 				}
 				subCfg := &types.Config{
-					Importer: &metaImporter{loaded: l, pkg: dep, inProgress: m.inProgress},
+					Importer: &metaImporter{loaded: l, pkg: dep, inProgress: m.inProgress, lockHeld: true},
 					Sizes:    sizes,
 					Error:    func(error) {},
 				}
@@ -991,6 +1059,12 @@ func (l *Loaded) Release() {
 // direct import's export data referenced it). Reading p's own export data into
 // a shared package view fills it in while preserving object identity.
 func (l *Loaded) CompleteTypes(p *packages.Package) *types.Package {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.completeTypesLocked(p)
+}
+
+func (l *Loaded) completeTypesLocked(p *packages.Package) *types.Package {
 	if p == nil {
 		return nil
 	}

@@ -534,8 +534,19 @@ func (r *Result) computeTargets(in Input) {
 				Factor{"complexity_density", round2(fs.ComplexityDensity), 0.3, "decisions per line"})
 		}
 	}
-	// One target per file: highest efficiency wins.
-	sort.Slice(ts, func(i, j int) bool { return ts[i].Efficiency > ts[j].Efficiency })
+	// One target per file: highest efficiency wins (deterministic tie-break).
+	sort.Slice(ts, func(i, j int) bool {
+		if ts[i].Efficiency != ts[j].Efficiency {
+			return ts[i].Efficiency > ts[j].Efficiency
+		}
+		if ts[i].Priority != ts[j].Priority {
+			return ts[i].Priority > ts[j].Priority
+		}
+		if ts[i].Path != ts[j].Path {
+			return ts[i].Path < ts[j].Path
+		}
+		return ts[i].Category < ts[j].Category
+	})
 	seen := map[string]bool{}
 	for i := range ts {
 		if seen[ts[i].Path] {
