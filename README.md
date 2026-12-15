@@ -49,7 +49,7 @@ goose mcp                  # start MCP server over stdio for AI agents
 | Command | What it reports |
 |---------|-----------------|
 | `dead-code`, `check` | Unused files, exports, unexported symbols, types, fields, methods, constants, variables, dependencies, unresolved imports, duplicate exports, stale suppressions, Go correctness/concurrency/leak checks, and 18 algorithmic & data-structure optimization rules. `--trace <file:Symbol>` explains one symbol's liveness. |
-| `health` | Function complexity (cyclomatic, cognitive, CRAP), large functions/files, file health scores, git-churn hotspots, ranked refactoring targets, and the project health score. `--coverage profile.out` switches CRAP from static-estimated to exact. |
+| `health` | Function complexity (cyclomatic, cognitive, CRAP), large functions/files, file health scores, git-churn hotspots, ranked refactoring targets, and the project health score. `--coverage profile.out` switches CRAP from static-estimated to exact; without it, CRAP alone raises no finding. |
 | `dupes` | Token-level clone detection with stable fingerprints and clone families. Thresholds: `--min-tokens`, `--min-lines`, `--threshold <pct>`. |
 | `architecture` | Import cycles (`--cycles`), boundary zone violations from presets or configured zones (`--boundaries`), and rule-pack policy violations (`--policy`). No selector reports all three. |
 | `audit` | The changed-file gate: dead-code + complexity + duplication over files changed since a base, with introduced-vs-inherited attribution and a pass/warn/fail verdict. |

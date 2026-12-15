@@ -71,9 +71,9 @@ var ruleDefaults = map[string]Severity{
 	"deep-import":           Off, // importing below a repository's public root
 
 	// Complexity, reported by the health analysis.
-	"complexity-cyclomatic": Error,
-	"complexity-cognitive":  Error,
-	"complexity-crap":       Error,
+	"complexity-cyclomatic": Warn,
+	"complexity-cognitive":  Warn,
+	"complexity-crap":       Warn,
 	"complexity-file-lines": Error,
 	"large-function":        Warn,
 	"large-file":            Warn,

@@ -494,7 +494,9 @@ func (r *Result) computeFindings(in Input) {
 					Lines: fi.Loc, Crap: crp,
 				})
 			}
-			if len(exceeded) == 0 {
+			// Without a coverage profile CRAP is a call-count estimate, so it
+			// never raises a finding on its own.
+			if len(exceeded) == 0 || (in.Cov == nil && len(exceeded) == 1 && exceeded[0] == "crap") {
 				continue
 			}
 			r.AboveCeiling++
