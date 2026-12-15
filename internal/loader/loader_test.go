@@ -173,3 +173,84 @@ func TestLoadTakesDependencyTypesFromExportData(t *testing.T) {
 		t.Errorf("CompleteTypes(fmt) did not load fmt.Stringer")
 	}
 }
+
+// writeTree lays down files under root for loader tests.
+func writeTree(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func loadedBases(t *testing.T, dir string) map[string]bool {
+	t.Helper()
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load(%s): %v", dir, err)
+	}
+	out := map[string]bool{}
+	for path := range ld.Files {
+		out[filepath.Base(path)] = true
+	}
+	return out
+}
+
+func TestNestedModulesThatReplaceTheRootAreLoaded(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod":           "module example.com/app\n\ngo 1.24\n",
+		"notify/notify.go": "package notify\n\ntype Client struct{}\n\nfunc (c *Client) SendReminder() error { return nil }\n",
+		"jobs/reminder/go.mod": "module example.com/app/jobs/reminder\n\ngo 1.24\n\n" +
+			"require example.com/app v0.0.0\n\nreplace example.com/app => ../..\n",
+		"jobs/reminder/main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = new(notify.Client).SendReminder() }\n",
+		// A nested module that does not build against the root stays out.
+		"tools/go.mod":   "module example.com/tools\n\ngo 1.24\n",
+		"tools/tools.go": "package tools\n",
+	})
+	t.Setenv("GOWORK", "")
+	m, err := loader.FindModule(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{root, filepath.Join(root, "jobs", "reminder")}
+	if m.WorkFile != "" || len(m.Workspaces) != 2 || m.Workspaces[0] != want[0] || m.Workspaces[1] != want[1] {
+		t.Fatalf("Workspaces = %v (WorkFile %q), want %v", m.Workspaces, m.WorkFile, want)
+	}
+	got := loadedBases(t, root)
+	if !got["notify.go"] || !got["main.go"] || got["tools.go"] {
+		t.Errorf("Load should cover the root and jobs/reminder only, got %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "go.work")); !os.IsNotExist(err) {
+		t.Errorf("Load must not leave a go.work in the project: %v", err)
+	}
+
+	t.Setenv("GOWORK", "off")
+	if m, _ := loader.FindModule(root); len(m.Workspaces) != 0 {
+		t.Errorf("GOWORK=off should keep nested modules out, got %v", m.Workspaces)
+	}
+}
+
+func TestParentWorkspaceLoadsOnlyUseDirsInsideTheRoot(t *testing.T) {
+	parent := t.TempDir()
+	writeTree(t, parent, map[string]string{
+		"go.work":              "go 1.24\n\nuse (\n\t./app\n\t./app/jobs/reminder\n\t./sibling\n)\n",
+		"app/go.mod":           "module example.com/app\n\ngo 1.24\n",
+		"app/notify/notify.go": "package notify\n\nfunc SendReminder() {}\n",
+		"app/jobs/reminder/go.mod": "module example.com/app/jobs/reminder\n\ngo 1.24\n\n" +
+			"require example.com/app v0.0.0\n\nreplace example.com/app => ../..\n",
+		"app/jobs/reminder/main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { notify.SendReminder() }\n",
+		"sibling/go.mod":            "module example.com/sibling\n\ngo 1.24\n",
+		"sibling/lib.go":            "package sibling\n",
+	})
+	t.Setenv("GOWORK", "")
+	got := loadedBases(t, filepath.Join(parent, "app"))
+	if !got["notify.go"] || !got["main.go"] || got["lib.go"] {
+		t.Errorf("Load should cover app and app/jobs/reminder only, got %v", got)
+	}
+}
