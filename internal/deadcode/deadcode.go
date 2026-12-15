@@ -87,6 +87,17 @@ func Run(a *Analysis) *Result {
 	for _, p := range a.Graph.EntryPackages(a.Cfg) {
 		entries[p] = true
 	}
+	var libMods []string
+	for mod := range a.Graph.LibraryModules(a.Cfg) {
+		libMods = append(libMods, mod)
+	}
+	sort.Strings(libMods)
+	for _, mod := range libMods {
+		r.Diags = append(r.Diags, report.Diag{
+			Path: mod, Kind: "library-module",
+			Message: "No main package found; treating the module as a library with its non-internal packages as entry points. Set publicPackages to choose them.",
+		})
+	}
 	a.compileMatchers()
 
 	// 1. Unused files: files in packages nothing reaches.
