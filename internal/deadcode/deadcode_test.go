@@ -1665,3 +1665,59 @@ func main() {
 		t.Errorf("expected only IsOne.NeverUsed as unused-method, got %v", unusedMethods)
 	}
 }
+
+func TestIndirectRequireImportedDirectly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": `module testmod
+
+go 1.24
+
+require github.com/indirect/dep v1.0.0 // indirect
+
+replace github.com/indirect/dep => ./dep
+`,
+		"main.go": `package main
+
+import "github.com/indirect/dep/sub"
+
+func main() { sub.Helper() }
+`,
+		"dep/go.mod": "module github.com/indirect/dep\n\ngo 1.24\n",
+		"dep/sub/sub.go": `package sub
+
+func Helper() {}
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	doc, _ := runAnalysis(t, dir)
+	var got []*report.Finding
+	for _, f := range doc.Findings {
+		if strings.HasSuffix(f.Kind, "-dependency") {
+			got = append(got, f)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("want one dependency finding, got %d: %+v", len(got), got)
+	}
+	f := got[0]
+	if f.Kind != "indirect-dependency" || f.Rule != "indirect-dependencies" || f.Severity != config.Warn {
+		t.Errorf("got kind %q rule %q severity %v, want indirect-dependency, indirect-dependencies, warn", f.Kind, f.Rule, f.Severity)
+	}
+	if f.Path != "main.go" || f.Line != 3 {
+		t.Errorf("got %s:%d, want main.go:3", f.Path, f.Line)
+	}
+	if !strings.Contains(f.Message, "github.com/indirect/dep") || !strings.Contains(f.Message, "// indirect") {
+		t.Errorf("message should name the module and its // indirect marker: %q", f.Message)
+	}
+	if len(f.Actions) != 1 || !strings.Contains(f.Actions[0].Description, "go mod tidy") {
+		t.Errorf("action should suggest go mod tidy: %+v", f.Actions)
+	}
+}
