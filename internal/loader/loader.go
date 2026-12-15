@@ -1,6 +1,6 @@
 // Package loader wraps golang.org/x/tools/go/packages so that every goose
-// analysis runs on one type-checked snapshot of the project: full syntax,
-// type information, and dependencies.
+// analysis runs on one type-checked snapshot of the project: full syntax and
+// type information for project packages, export-data types for dependencies.
 package loader
 
 import (
@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/tools/go/gcexportdata"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -57,6 +58,8 @@ type Loaded struct {
 	// uses still count (nothing is falsely dead) but their declarations are
 	// not analyzed; callers surface them as workspace diagnostics.
 	SkippedFiles []SkippedFile
+
+	typesByPath map[string]*types.Package
 }
 
 // SkippedFile is one size-guard exclusion.
@@ -247,8 +250,11 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 		opts.Patterns = defaultLoadPatterns(opts.Dir, mod)
 	}
 	cfg := &packages.Config{
+		// No NeedDeps: dependencies take their types from export data instead
+		// of being parsed and type-checked from source, which dominated memory.
+		// NeedExportFile keeps the export data paths for CompleteTypes.
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
-			packages.NeedImports | packages.NeedDeps | packages.NeedTypes |
+			packages.NeedImports | packages.NeedExportFile | packages.NeedTypes |
 			packages.NeedSyntax | packages.NeedTypesInfo,
 		Dir:     opts.Dir,
 		Tests:   opts.Tests,
@@ -637,6 +643,54 @@ func resolveSyntaxPkgPath(dir, absRoot string, mod Module, wsMods map[string]Mod
 		return mod.Path + "/" + filepath.ToSlash(rel)
 	}
 	return filepath.ToSlash(rel)
+}
+
+// CompleteTypes returns p.Types with every declaration of p present. Load
+// reads export data only for the project's direct imports, so an indirect
+// dependency may hold only the objects those imports mention (or nil if no
+// direct import's export data referenced it). Reading p's own export data into
+// a shared package view fills it in while preserving object identity.
+func (l *Loaded) CompleteTypes(p *packages.Package) *types.Package {
+	if p == nil {
+		return nil
+	}
+	if p.Types != nil && p.Types.Complete() {
+		return p.Types
+	}
+	if p.ExportFile == "" {
+		return p.Types
+	}
+	if l.typesByPath == nil {
+		l.typesByPath = map[string]*types.Package{}
+		packages.Visit(l.Pkgs, func(q *packages.Package) bool {
+			if q.Types != nil {
+				prev := l.typesByPath[q.PkgPath]
+				if prev == nil || (!prev.Complete() && q.Types.Complete()) {
+					l.typesByPath[q.PkgPath] = q.Types
+				}
+			}
+			return true
+		}, nil)
+	}
+	if existing := l.typesByPath[p.PkgPath]; existing != nil && existing.Complete() {
+		p.Types = existing
+		return existing
+	}
+	f, err := os.Open(p.ExportFile)
+	if err != nil {
+		return p.Types
+	}
+	defer f.Close()
+	r, err := gcexportdata.NewReader(f)
+	if err != nil {
+		return p.Types
+	}
+	tp, err := gcexportdata.Read(r, l.Fset, l.typesByPath, p.PkgPath)
+	if err == nil && tp != nil {
+		p.Types = tp
+		l.typesByPath[p.PkgPath] = tp
+	}
+	return p.Types
 }
 
 // IsProjectPkg reports whether a package belongs to the analyzed project
