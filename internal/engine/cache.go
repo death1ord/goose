@@ -27,7 +27,7 @@ import (
 	"github.com/death1ord/goose/internal/version"
 )
 
-const cacheSchemaVersion = "goose-facts-cache-v13"
+const cacheSchemaVersion = "goose-facts-cache-v14"
 
 var (
 	binFpOnce sync.Once
@@ -665,6 +665,7 @@ func loaderModuleFromFacts(m facts.ModuleInfo) loader.Module {
 		Dir:               m.Dir,
 		Requires:          m.Requires,
 		Replaces:          m.Replaces,
+		IndirectRequires:  m.IndirectRequires,
 		Tools:             m.Tools,
 		TransitiveModules: m.TransitiveModules,
 		Vendor:            m.Vendor,

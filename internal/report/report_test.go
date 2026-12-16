@@ -124,3 +124,20 @@ func TestHealthJSONEmitsLargeFiles(t *testing.T) {
 		t.Errorf("expected HealthJSON to emit large_files for <file> finding, got:\n%s", out)
 	}
 }
+
+func TestHumanShowsDependencyLocationOnlyWhenSet(t *testing.T) {
+	d := NewDoc("dead-code")
+	d.Findings = []*Finding{
+		{Kind: "unused-dependency", Rule: "unused-dependencies", Path: "go.mod", Line: 5, Severity: config.Error,
+			Extra: map[string]any{"package_name": "example.com/unused", "location": "require"}},
+		{Kind: "unlisted-dependency", Rule: "unlisted-dependencies", Path: "main.go", Line: 6, Severity: config.Error,
+			Extra: map[string]any{"package_name": "example.com/unlisted", "specifier": "example.com/unlisted"}},
+	}
+	out := d.Human(false)
+	if !strings.Contains(out, "example.com/unused (require)") {
+		t.Errorf("unused dependency should keep its location:\n%s", out)
+	}
+	if strings.Contains(out, "<nil>") || !strings.Contains(out, "example.com/unlisted") {
+		t.Errorf("unlisted dependency should print its path without a location:\n%s", out)
+	}
+}

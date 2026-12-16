@@ -24,6 +24,7 @@ func moduleInfoFromLoader(m loader.Module) ModuleInfo {
 		Dir:               m.Dir,
 		Requires:          m.Requires,
 		Replaces:          m.Replaces,
+		IndirectRequires:  m.IndirectRequires,
 		Tools:             m.Tools,
 		TransitiveModules: m.TransitiveModules,
 		Vendor:            m.Vendor,
