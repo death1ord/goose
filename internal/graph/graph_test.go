@@ -198,3 +198,29 @@ func TestEntryPackagesLibraryModulesInWorkspace(t *testing.T) {
 		t.Errorf("with publicPackages set, entry packages = %q, want %q", got, want)
 	}
 }
+
+func TestLibraryModuleIgnoresNestedAuxiliaryMain(t *testing.T) {
+	p := project(map[string][]string{
+		"example.com/lib/textutil":               {},
+		"example.com/lib/textutil/examples/demo": {"example.com/lib/textutil"},
+		"example.com/lib/pkg/foo/tools/gen":      {},
+	})
+	p.EntryPkgs["example.com/lib/textutil/examples/demo"] = true
+	p.EntryPkgs["example.com/lib/pkg/foo/tools/gen"] = true
+	for _, ff := range p.Files {
+		if p.EntryPkgs[ff.PkgPath] {
+			ff.PkgName = "main"
+		}
+	}
+	p.Module = facts.ModuleInfo{Path: "example.com/lib"}
+	g := Build(p)
+	cfg := config.Defaults()
+	libs := g.LibraryModules(cfg)
+	if len(libs["example.com/lib"]) != 1 || libs["example.com/lib"][0] != "example.com/lib/textutil" {
+		t.Fatalf("nested examples/tools mains must not disable library detection; got libs=%v", libs)
+	}
+	entries := strings.Join(g.EntryPackages(cfg), " ")
+	if !strings.Contains(entries, "example.com/lib/textutil") {
+		t.Errorf("expected example.com/lib/textutil in entry packages, got %q", entries)
+	}
+}

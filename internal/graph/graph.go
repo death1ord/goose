@@ -186,13 +186,11 @@ func isAuxiliaryMainPkg(mod, pkg string) bool {
 	if rel == pkg || rel == "" {
 		return false
 	}
-	seg := rel
-	if i := strings.IndexByte(seg, '/'); i >= 0 {
-		seg = seg[:i]
-	}
-	switch seg {
-	case "examples", "example", "_examples", "tools", "scripts", "hack":
-		return true
+	for _, seg := range strings.Split(rel, "/") {
+		switch seg {
+		case "examples", "example", "_examples", "tools", "scripts", "hack":
+			return true
+		}
 	}
 	return false
 }
