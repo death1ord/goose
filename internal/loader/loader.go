@@ -36,6 +36,12 @@ type Module struct {
 	Requires []string
 	// Replaces lists the module paths a replace directive redirects.
 	Replaces []string
+	// Tools lists Go 1.24+ `tool` directive package paths declared in go.mod.
+	Tools []string
+	// TransitiveModules lists external module paths imported anywhere in the
+	// loaded dependency graph (including transitive deps), used to recognize
+	// MVS/CVE version pins in go.mod.
+	TransitiveModules []string
 	// Vendor is true when a vendor/ directory shadows the module cache.
 	Vendor bool
 	// WorkFile is the resolved go.work file path, if workspace mode is active.
@@ -173,6 +179,13 @@ func parseGoModFile(dir, candidate string, data []byte) (Module, error) {
 	for _, rep := range f.Replace {
 		m.Replaces = append(m.Replaces, rep.Old.Path)
 	}
+	seenTool := map[string]bool{}
+	for _, tl := range f.Tool {
+		if tl.Path != "" && !seenTool[tl.Path] {
+			m.Tools = append(m.Tools, tl.Path)
+			seenTool[tl.Path] = true
+		}
+	}
 	if _, statErr := os.Stat(filepath.Join(dir, "vendor")); statErr == nil {
 		m.Vendor = true
 	}
@@ -261,7 +274,7 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 		// NeedExportFile keeps the export data paths for CompleteTypes.
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
 			packages.NeedImports | packages.NeedExportFile | packages.NeedTypes |
-			packages.NeedSyntax | packages.NeedTypesInfo,
+			packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
 		Dir:     opts.Dir,
 		Tests:   opts.Tests,
 		Context: ctx,
@@ -327,6 +340,7 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 		}
 	}
 	out.Module = mod
+	out.Module.TransitiveModules = collectTransitiveModules(out)
 	if len(out.Files) == 0 {
 		if len(out.TypeErrors) > 0 {
 			return out, fmt.Errorf("no Go files could be parsed: %s", out.TypeErrors[0])
@@ -691,6 +705,7 @@ func LoadMeta(ctx context.Context, opts Options) (*Loaded, error) {
 		Tests:      opts.Tests,
 		Module:     mod,
 	}
+	out.Module.TransitiveModules = collectTransitiveModules(out)
 	skipSeen := map[string]bool{}
 	for _, p := range pkgs {
 		if isTestMainPkg(p) {
@@ -1117,6 +1132,21 @@ func (l *Loaded) IsProjectPkg(p *packages.Package) bool {
 	if p == nil || p.PkgPath == "unsafe" || p.PkgPath == "builtin" {
 		return false
 	}
+	if p.Module != nil && p.Module.Path != "" {
+		if l.Module.Path != "" && p.Module.Path == l.Module.Path {
+			return true
+		}
+		for _, wm := range l.Module.WorkspaceModules {
+			if wm.Path != "" && p.Module.Path == wm.Path {
+				return true
+			}
+		}
+		// Package explicitly declares ownership by a different external module
+		// (e.g., an external nested submodule github.com/org/platform/sdk).
+		if l.Module.Path != "" || len(l.Module.WorkspaceModules) > 0 {
+			return false
+		}
+	}
 	if l.Module.Path != "" {
 		if p.PkgPath == l.Module.Path || strings.HasPrefix(p.PkgPath, l.Module.Path+"/") {
 			return true
@@ -1129,6 +1159,31 @@ func (l *Loaded) IsProjectPkg(p *packages.Package) bool {
 		}
 	}
 	return false
+}
+
+func collectTransitiveModules(l *Loaded) []string {
+	if l == nil || len(l.Pkgs) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	packages.Visit(l.Pkgs, func(p *packages.Package) bool {
+		if p == nil || p.Module == nil || p.Module.Path == "" {
+			return true
+		}
+		if !l.IsProjectPkg(p) {
+			seen[p.Module.Path] = true
+		}
+		return true
+	}, nil)
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for m := range seen {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ProjectPackages returns the packages the module owns.

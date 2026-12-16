@@ -6,8 +6,76 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/death1ord/goose/internal/config"
 	"github.com/death1ord/goose/internal/facts"
 )
+
+// entryPackagesForHealth returns packages whose exported API is considered
+// externally consumable (main packages, library modules, configured entry and
+// publicPackages, and polyrepo public packages) so health metrics and targets
+// align with dead-code entry-point semantics.
+func entryPackagesForHealth(in Input) map[string]bool {
+	entries := map[string]bool{}
+	if in.Graph != nil && in.Cfg != nil {
+		for _, pkg := range in.Graph.EntryPackages(in.Cfg) {
+			entries[pkg] = true
+		}
+		return entries
+	}
+	if in.Facts != nil {
+		for pkg := range in.Facts.EntryPkgs {
+			entries[pkg] = true
+		}
+	}
+	if in.Cfg != nil && in.Facts != nil {
+		add := func(patterns []string) {
+			var negs []string
+			for _, pat := range patterns {
+				if strings.HasPrefix(pat, "!") {
+					negs = append(negs, strings.TrimPrefix(pat, "!"))
+					continue
+				}
+				for _, ff := range in.Facts.Files {
+					if ff != nil && !ff.InTest && (pat == ff.PkgPath || config.MatchPath(pat, ff.PkgPath) || config.MatchPath(pat, ff.Rel)) {
+						entries[ff.PkgPath] = true
+					}
+				}
+			}
+			for _, neg := range negs {
+				for _, ff := range in.Facts.Files {
+					if ff != nil && !ff.InTest && !in.Facts.EntryPkgs[ff.PkgPath] && (neg == ff.PkgPath || config.MatchPath(neg, ff.PkgPath) || config.MatchPath(neg, ff.Rel)) {
+						delete(entries, ff.PkgPath)
+					}
+				}
+			}
+		}
+		add(in.Cfg.Entry)
+		add(in.Cfg.PublicPackages)
+	}
+	return entries
+}
+
+func isHealthPublicExport(in Input, entries map[string]bool, ff *facts.FileFacts, e *facts.Entity) bool {
+	if e == nil || !e.Exported || ff == nil {
+		return false
+	}
+	if in.Cfg != nil && !in.Cfg.IncludeEntryExports && entries[e.PkgPath] && ff.PkgName != "main" {
+		return true
+	}
+	if in.Cfg != nil {
+		for _, ie := range in.Cfg.IgnoreExports {
+			if ie.File != "" && ie.File != ff.Rel && !config.MatchPath(ie.File, ff.Rel) {
+				continue
+			}
+			for _, exp := range ie.Exports {
+				if exp == e.Name || config.MatchName(exp, e.Name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // ---------------------------------------------------------------------------
 // File scores.
@@ -32,6 +100,7 @@ func (r *Result) computeFileScores(in Input) {
 			}
 		}
 	}
+	entries := entryPackagesForHealth(in)
 	exportN, deadN := map[string]int{}, map[string]int{}
 	var out []FileScore
 	for _, ff := range sortedFiles(in) {
@@ -48,7 +117,7 @@ func (r *Result) computeFileScores(in Input) {
 			if e.Exported && !e.Local && !e.InterfaceMethod &&
 				(e.Kind == facts.KindFunc || e.Kind == facts.KindType) {
 				exportN[ff.Rel]++
-				if len(in.Facts.LiveUses(key)) == 0 {
+				if len(in.Facts.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, ff, e) {
 					deadN[ff.Rel]++
 				}
 			}
@@ -208,12 +277,13 @@ func isWord(c rune) bool {
 
 func (r *Result) computeVitals(in Input, out *Result) {
 	proj := in.Facts
+	entries := entryPackagesForHealth(in)
 	var files, deadFiles, exported, deadEx, funcs, ccSum, crit int
 	criticalCC := 2 * in.Cfg.MaxCyclomatic()
 	for _, ff := range sortedFiles(in) {
 		files++
 		if len(ff.Entities) > 0 {
-			alive := ff.PkgName == "main" || (proj.EntryPkgs != nil && proj.EntryPkgs[ff.PkgPath])
+			alive := ff.PkgName == "main" || entries[ff.PkgPath] || (proj.EntryPkgs != nil && proj.EntryPkgs[ff.PkgPath])
 			if !alive {
 				for _, key := range ff.Entities {
 					e := proj.Entities[key]
@@ -238,7 +308,7 @@ func (r *Result) computeVitals(in Input, out *Result) {
 			}
 			if e.Exported && !e.Local && !e.InterfaceMethod {
 				exported++
-				if len(proj.LiveUses(key)) == 0 {
+				if len(proj.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, ff, e) {
 					deadEx++
 				}
 			}
@@ -425,6 +495,7 @@ func (r *Result) computeTargets(in Input) {
 	for _, f := range r.cycleFiles(in) {
 		cycles[f] = true
 	}
+	entries := entryPackagesForHealth(in)
 	deadBy := map[string][]string{}
 	exportBy := map[string]int{}
 	for _, ff := range in.Facts.Files {
@@ -438,7 +509,7 @@ func (r *Result) computeTargets(in Input) {
 				continue
 			}
 			exportBy[ff.Rel]++
-			if len(in.Facts.LiveUses(key)) == 0 {
+			if len(in.Facts.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, ff, e) {
 				deadBy[ff.Rel] = append(deadBy[ff.Rel], funcQual(e))
 			}
 		}

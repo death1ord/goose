@@ -587,7 +587,7 @@ func (r *Result) coverageOf(in Input, rel string, e *facts.Entity) float64 {
 		}
 	}
 	for _, u := range in.Facts.Uses[e.Key] {
-		if !u.SelfPackage && u.File != e.File {
+		if u.FromTest || (!u.SelfPackage && u.File != e.File) {
 			return 0.85
 		}
 	}

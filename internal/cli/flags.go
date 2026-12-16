@@ -52,6 +52,7 @@ type Global struct {
 	ProductionDupes bool
 
 	IncludeEntryExports bool
+	Polyrepo            bool
 	ShowCascade         bool
 
 	ChangedSince string
@@ -159,6 +160,7 @@ var (
 		"--production-health":       func(f *Flags) { f.ProductionH = true },
 		"--production-dupes":        func(f *Flags) { f.ProductionDupes = true },
 		"--include-entry-exports":   func(f *Flags) { f.IncludeEntryExports = true },
+		"--polyrepo":                func(f *Flags) { f.Polyrepo = true },
 		"--show-cascade":            func(f *Flags) { f.ShowCascade = true },
 		"--diff-stdin":              func(f *Flags) { f.DiffStdin = true },
 		"--fail-on-stale-baseline":  func(f *Flags) { f.FailOnStaleBaseline = true },

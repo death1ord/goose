@@ -20,13 +20,15 @@ import (
 // Build collects the entity and usage view of a loaded project.
 func moduleInfoFromLoader(m loader.Module) ModuleInfo {
 	mi := ModuleInfo{
-		Path:       m.Path,
-		Dir:        m.Dir,
-		Requires:   m.Requires,
-		Replaces:   m.Replaces,
-		Vendor:     m.Vendor,
-		WorkFile:   m.WorkFile,
-		Workspaces: m.Workspaces,
+		Path:              m.Path,
+		Dir:               m.Dir,
+		Requires:          m.Requires,
+		Replaces:          m.Replaces,
+		Tools:             m.Tools,
+		TransitiveModules: m.TransitiveModules,
+		Vendor:            m.Vendor,
+		WorkFile:          m.WorkFile,
+		Workspaces:        m.Workspaces,
 	}
 	if len(m.WorkspaceModules) > 0 {
 		mi.WorkspaceModules = make([]ModuleInfo, len(m.WorkspaceModules))
@@ -194,24 +196,55 @@ func BuildStreaming(ld *loader.Loaded) *Project {
 }
 
 func newBuilder(ld *loader.Loaded) *builder {
+	projPkgs := map[string]bool{}
+	for _, p := range ld.Pkgs {
+		if p != nil && ld.IsProjectPkg(p) {
+			projPkgs[p.PkgPath] = true
+		}
+	}
 	return &builder{
-		ld:         ld,
-		objectKeys: map[types.Object]Key{},
-		methodRecv: map[Key]string{},
-		fieldKeys:  map[string][]Key{},
+		ld:              ld,
+		projPkgPaths:    projPkgs,
+		objectKeys:      map[types.Object]Key{},
+		methodRecv:      map[Key]string{},
+		fieldKeys:       map[string][]Key{},
+		extInstSeen:     map[string]bool{},
+		inlineIfaceSeen: map[string]bool{},
 		proj: &Project{
-			Module:             moduleInfoFromLoader(ld.Module),
-			Files:              map[string]*FileFacts{},
-			Entities:           map[Key]*Entity{},
-			Uses:               map[Key][]UseSite{},
-			EntryPkgs:          map[string]bool{},
-			InterfaceMethods:   map[Key][]Key{},
-			InterfaceSatisfied: map[Key]bool{},
-			ReflectivePkgs:     map[string]bool{},
-			SkippedFiles:       map[string]bool{},
-			EntitySpans:        map[Key][]Span{},
-			Fset:               ld.Fset,
+			Module:               moduleInfoFromLoader(ld.Module),
+			Files:                map[string]*FileFacts{},
+			Entities:             map[Key]*Entity{},
+			Uses:                 map[Key][]UseSite{},
+			EntryPkgs:            map[string]bool{},
+			InterfaceMethods:     map[Key][]Key{},
+			InterfaceSatisfied:   map[Key]bool{},
+			ReflectivePkgs:       map[string]bool{},
+			SignatureTypes:       map[Key][]Key{},
+			EmbeddedTypes:        map[Key][]Key{},
+			UsedAsFuncVal:        map[Key]bool{},
+			ExternalIfaceMethods: map[Key]bool{},
+			SkippedFiles:         map[string]bool{},
+			EntitySpans:          map[Key][]Span{},
+			Fset:                 ld.Fset,
 		},
+	}
+}
+
+func (b *builder) isProjectPkgPath(pkgPath string) bool {
+	if pkgPath == "" {
+		return false
+	}
+	return b.projPkgPaths[pkgPath]
+}
+
+func (b *builder) recordSignatureTypes(key Key, t types.Type) {
+	if key == "" || t == nil {
+		return
+	}
+	var refs []Key
+	b.collectReferencedProjectTypes(t, 0, map[types.Type]bool{}, &refs, map[Key]bool{})
+	if len(refs) > 0 {
+		b.proj.SignatureTypes[key] = append(b.proj.SignatureTypes[key], refs...)
 	}
 }
 
@@ -244,21 +277,26 @@ func clearEntityAST(e *Entity) {
 
 // builder holds one collection pass.
 type builder struct {
-	ld         *loader.Loaded
-	proj       *Project
-	objectKeys map[types.Object]Key
-	methodRecv map[Key]string // method key -> receiver type name
+	ld           *loader.Loaded
+	proj         *Project
+	projPkgPaths map[string]bool
+	objectKeys   map[types.Object]Key
+	methodRecv   map[Key]string // method key -> receiver type name
 	// fieldKeys indexes field keys by "pkg\x1fname" so a field object from a
 	// test-binary package variant (a duplicate compilation with fresh
 	// types.Objects) can still resolve to its entity when the name is unique.
 	fieldKeys map[string][]Key
 	rwTracker *rwLockTracker
 
-	instConcretes  map[Key][]types.Type
-	instIfaces     map[Key][]*types.Interface
-	instSeen       map[Key]map[string]bool
-	instCollected  bool
-	reflectScanned bool
+	instConcretes   map[Key][]types.Type
+	instIfaces      map[Key][]*types.Interface
+	instSeen        map[Key]map[string]bool
+	extInstIfaces   []*types.Interface
+	extInstSeen     map[string]bool
+	inlineIfaces    []*types.Interface
+	inlineIfaceSeen map[string]bool
+	instCollected   bool
+	reflectScanned  bool
 }
 
 // resolveObjKey maps a used object to its entity key. Identity is the fast
@@ -529,6 +567,9 @@ func (b *builder) collectFunc(e *loader.FileEntry, ff *FileFacts, d *ast.FuncDec
 		TestFile: ff.InTest, Func: fi, DocTags: parseDocTags(doc),
 	})
 	b.objectKeys[obj] = key
+	if obj.Exported() {
+		b.recordSignatureTypes(key, obj.Type())
+	}
 	if kind == KindMethod {
 		b.methodRecv[key] = recv
 	}
@@ -578,6 +619,9 @@ func (b *builder) collectGenDecl(e *loader.FileEntry, ff *FileFacts, g *ast.GenD
 					TestFile: ff.InTest, DocTags: parseDocTags(doc),
 				})
 				b.objectKeys[obj] = key
+				if obj.Exported() {
+					b.recordSignatureTypes(key, obj.Type())
+				}
 				b.addSpan(key, e.Path, pos.Line, pos.Line)
 			}
 		}
@@ -601,7 +645,7 @@ func (b *builder) collectTypeSpec(e *loader.FileEntry, ff *FileFacts, g *ast.Gen
 		return
 	}
 	kind := KindType
-	if _, isIface := tn.Type().Underlying().(*types.Interface); isIface {
+	if _, isIface := tn.Type().Underlying().(*types.Interface); isIface && !tn.IsAlias() {
 		kind = KindInterface
 	}
 	key := MakeKey(kind, tn.Pkg().Path(), "", sp.Name.Name)
@@ -619,6 +663,13 @@ func (b *builder) collectTypeSpec(e *loader.FileEntry, ff *FileFacts, g *ast.Gen
 	})
 	b.objectKeys[obj] = key
 	b.addSpan(key, e.Path, pos.Line, endPos.Line)
+	if tn.Exported() {
+		if tn.IsAlias() {
+			b.recordSignatureTypes(key, types.Unalias(tn.Type()))
+		} else {
+			b.recordSignatureTypes(key, tn.Type().Underlying())
+		}
+	}
 	if !tn.IsAlias() {
 		if kind == KindInterface {
 			b.collectInterfaceMethods(e, ff, tn)
@@ -628,6 +679,22 @@ func (b *builder) collectTypeSpec(e *loader.FileEntry, ff *FileFacts, g *ast.Gen
 				ent.StructSize, ent.OptimalStructSize = computeStructPadding(st)
 			}
 			b.collectFields(e, ff, sp, tn, st)
+			for i := 0; i < st.NumFields(); i++ {
+				fld := st.Field(i)
+				if !fld.Embedded() {
+					continue
+				}
+				if named, ok := namedOf(fld.Type()); ok && named.Obj() != nil && named.Obj().Pkg() != nil && b.isProjectPkgPath(named.Obj().Pkg().Path()) {
+					embKind := KindType
+					if _, isIface := named.Underlying().(*types.Interface); isIface {
+						embKind = KindInterface
+					}
+					embKey := MakeKey(embKind, named.Obj().Pkg().Path(), "", named.Obj().Name())
+					if !containsKey(b.proj.EmbeddedTypes[key], embKey) {
+						b.proj.EmbeddedTypes[key] = append(b.proj.EmbeddedTypes[key], embKey)
+					}
+				}
+			}
 		}
 	}
 }
@@ -751,6 +818,7 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 	info := e.Pkg.TypesInfo
 	selfPkgPath := e.Pkg.PkgPath
 	writeOnly := collectWriteOnlyIdents(e.Syntax)
+	directCalls := collectDirectCallIdents(e.Syntax)
 	for ident, obj := range info.Uses {
 		pos := b.ld.Fset.Position(ident.Pos())
 		if pos.Filename != e.Path {
@@ -769,6 +837,9 @@ func (b *builder) collectUses(e *loader.FileEntry) {
 		case *types.Func:
 			if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil {
 				kind = "method"
+			}
+			if !directCalls[ident] {
+				b.proj.UsedAsFuncVal[key] = true
 			}
 		case *types.TypeName:
 			kind = "type"
@@ -941,10 +1012,10 @@ func (b *builder) resolve() {
 // through http.Client.Transport, flag.FlagSet.Var, or a generated gRPC
 // registrar, so the interface need not be referenced in the project.
 func (b *builder) creditLoadedInterfaces() {
-	byFirst := b.interfacesByFirstMethod()
+	instConcretes, _ := b.collectInstantiatedTypes()
+	byFirst, extMethodSigs := b.interfacesByFirstMethod()
 	errIface := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 	byFirst["Error"] = append(byFirst["Error"], errIface)
-	instConcretes, _ := b.collectInstantiatedTypes()
 	checkedLen := map[Key]int{}
 	credited := map[Key]bool{}
 	recordMethod := func(mKey Key) {
@@ -953,6 +1024,38 @@ func (b *builder) creditLoadedInterfaces() {
 			b.recordUse(UseSite{Key: mKey, Kind: "iface", SelfPackage: true})
 		}
 	}
+	creditPromoted := func(ownerObj *types.TypeName, mset *types.MethodSet, mName string) {
+		recordMethod(MakeKey(KindMethod, ownerObj.Pkg().Path(), ownerObj.Name(), mName))
+		if mset == nil {
+			return
+		}
+		sel := mset.Lookup(ownerObj.Pkg(), mName)
+		if sel == nil {
+			sel = mset.Lookup(nil, mName)
+		}
+		if sel == nil {
+			return
+		}
+		if fn, ok := sel.Obj().(*types.Func); ok {
+			if k, ok := b.resolveObjKey(fn); ok {
+				recordMethod(k)
+			}
+		}
+		idx := sel.Index()
+		if len(idx) >= 2 {
+			if st := structOf(ownerObj.Type()); st != nil && idx[0] < st.NumFields() {
+				if fKey, ok := b.resolveObjKey(st.Field(idx[0])); ok {
+					b.recordUse(UseSite{Key: fKey, Kind: "embed", SelfPackage: true})
+				}
+			}
+		}
+	}
+
+	// Mark project interface methods whose name+signature matches an external
+	// loaded interface or well-known Go structural interface, so opt-in
+	// unused-interface-methods does not flag methods called by external deps.
+	b.markExternalInterfaceMethods(extMethodSigs)
+
 	// Every loaded variant: types declared in _test.go files exist only in the
 	// test variant's scope, and test files may also attach methods to non-test types.
 	for _, pkg := range b.ld.Pkgs {
@@ -983,19 +1086,69 @@ func (b *builder) creditLoadedInterfaces() {
 			checkedLen[typeKey] = mset.Len()
 			candidates := append([]types.Type{obj.Type()}, instConcretes[typeKey]...)
 			for m := 0; m < mset.Len(); m++ {
-				for _, it := range byFirst[mset.At(m).Obj().Name()] {
+				mObj := mset.At(m).Obj()
+				mName := mObj.Name()
+				if fn, ok := mObj.(*types.Func); ok {
+					if sig, ok := fn.Type().(*types.Signature); ok && isWellKnownStructuralMethod(mName, sig) {
+						creditPromoted(obj, mset, mName)
+					}
+				}
+				for _, it := range byFirst[mName] {
 					if !satisfiesAny(candidates, it) {
 						continue
 					}
 					for i := 0; i < it.NumMethods(); i++ {
-						mName := it.Method(i).Name()
-						recordMethod(MakeKey(KindMethod, obj.Pkg().Path(), obj.Name(), mName))
+						creditPromoted(obj, mset, it.Method(i).Name())
 					}
 					if it == errIface {
-						for _, mName := range []string{"Unwrap", "Is", "As"} {
-							recordMethod(MakeKey(KindMethod, obj.Pkg().Path(), obj.Name(), mName))
+						for _, em := range []string{"Unwrap", "Is", "As"} {
+							creditPromoted(obj, mset, em)
 						}
 					}
+				}
+			}
+			if matchSortInterface(mset) {
+				for _, sm := range []string{"Len", "Less", "Swap"} {
+					creditPromoted(obj, mset, sm)
+				}
+			}
+			if matchFlagValue(mset) {
+				for _, fm := range []string{"String", "Set"} {
+					creditPromoted(obj, mset, fm)
+				}
+			}
+		}
+	}
+}
+
+func (b *builder) markExternalInterfaceMethods(extMethodSigs map[string][]*types.Signature) {
+	for ifaceKey, mKeys := range b.proj.InterfaceMethods {
+		t, ok := b.projectType(ifaceKey.Pkg(), ifaceKey.Name())
+		if !ok {
+			continue
+		}
+		it, ok := t.Underlying().(*types.Interface)
+		if !ok {
+			continue
+		}
+		for i := 0; i < it.NumExplicitMethods(); i++ {
+			m := it.ExplicitMethod(i)
+			sig, ok := m.Type().(*types.Signature)
+			if !ok {
+				continue
+			}
+			mKey := MakeKey(KindMethod, m.Pkg().Path(), ifaceKey.Name(), m.Name())
+			if !containsKey(mKeys, mKey) {
+				continue
+			}
+			if isWellKnownStructuralMethod(m.Name(), sig) {
+				b.proj.ExternalIfaceMethods[mKey] = true
+				continue
+			}
+			for _, extSig := range extMethodSigs[m.Name()] {
+				if types.Identical(sig, extSig) {
+					b.proj.ExternalIfaceMethods[mKey] = true
+					break
 				}
 			}
 		}
@@ -1039,17 +1192,63 @@ func (b *builder) recordInstantiatedTypes(info *types.Info) {
 	if info == nil {
 		return
 	}
-	add := func(t types.Type) {
-		if t == nil {
+	visited := map[types.Type]bool{}
+	var add func(t types.Type, depth int)
+	add = func(t types.Type, depth int) {
+		if t == nil || depth > 3 {
 			return
 		}
 		t = types.Unalias(t)
 		if ptr, ok := t.(*types.Pointer); ok {
 			t = types.Unalias(ptr.Elem())
 		}
+		if visited[t] {
+			return
+		}
+		switch u := t.(type) {
+		case *types.Signature:
+			visited[t] = true
+			if p := u.Params(); p != nil {
+				for i := 0; i < p.Len(); i++ {
+					add(p.At(i).Type(), depth+1)
+				}
+			}
+			if r := u.Results(); r != nil {
+				for i := 0; i < r.Len(); i++ {
+					add(r.At(i).Type(), depth+1)
+				}
+			}
+			return
+		case *types.Slice:
+			add(u.Elem(), depth+1)
+			return
+		case *types.Array:
+			add(u.Elem(), depth+1)
+			return
+		case *types.Chan:
+			add(u.Elem(), depth+1)
+			return
+		case *types.Map:
+			add(u.Key(), depth+1)
+			add(u.Elem(), depth+1)
+			return
+		case *types.Interface:
+			if u.IsMethodSet() && u.NumMethods() > 0 {
+				sig := u.String()
+				if !b.inlineIfaceSeen[sig] {
+					b.inlineIfaceSeen[sig] = true
+					b.inlineIfaces = append(b.inlineIfaces, u)
+				}
+			}
+			return
+		}
 		named, ok := t.(*types.Named)
 		if !ok || named.TypeArgs().Len() == 0 {
 			return
+		}
+		visited[t] = true
+		for i := 0; i < named.TypeArgs().Len(); i++ {
+			add(named.TypeArgs().At(i), depth+1)
 		}
 		origObj := named.Origin().Obj()
 		if origObj == nil || origObj.Pkg() == nil {
@@ -1058,15 +1257,20 @@ func (b *builder) recordInstantiatedTypes(info *types.Info) {
 		sig := named.String()
 		if it, isIface := named.Underlying().(*types.Interface); isIface {
 			key := MakeKey(KindInterface, origObj.Pkg().Path(), "", origObj.Name())
-			if _, ok := b.proj.InterfaceMethods[key]; !ok {
+			if _, ok := b.proj.InterfaceMethods[key]; ok {
+				if b.instSeen[key] == nil {
+					b.instSeen[key] = map[string]bool{}
+				}
+				if !b.instSeen[key][sig] {
+					b.instSeen[key][sig] = true
+					b.instIfaces[key] = append(b.instIfaces[key], it)
+				}
 				return
 			}
-			if b.instSeen[key] == nil {
-				b.instSeen[key] = map[string]bool{}
-			}
-			if !b.instSeen[key][sig] {
-				b.instSeen[key][sig] = true
-				b.instIfaces[key] = append(b.instIfaces[key], it)
+			// Instantiated external generic interface (e.g. ext.Repository[K, V]).
+			if it.IsMethodSet() && it.NumMethods() > 0 && !b.extInstSeen[sig] {
+				b.extInstSeen[sig] = true
+				b.extInstIfaces = append(b.extInstIfaces, it)
 			}
 			return
 		}
@@ -1083,10 +1287,10 @@ func (b *builder) recordInstantiatedTypes(info *types.Info) {
 		}
 	}
 	for _, inst := range info.Instances {
-		add(inst.Type)
+		add(inst.Type, 0)
 	}
 	for _, tv := range info.Types {
-		add(tv.Type)
+		add(tv.Type, 0)
 	}
 }
 
@@ -1096,11 +1300,21 @@ func (b *builder) recordInstantiatedTypes(info *types.Info) {
 // Dependency packages are not in ld.Pkgs; they hang off the Imports of each
 // loaded package, and indirect export-data dependencies are completed via
 // ld.CompleteTypes so interfaces like fmt.Stringer remain visible.
-func (b *builder) interfacesByFirstMethod() map[string][]*types.Interface {
+func (b *builder) interfacesByFirstMethod() (map[string][]*types.Interface, map[string][]*types.Signature) {
 	out := map[string][]*types.Interface{}
+	extMethodSigs := map[string][]*types.Signature{}
 	seenPkg := map[*packages.Package]bool{}
 	seenTypes := map[*types.Package]bool{}
 	seenIface := map[*types.Interface]bool{}
+	seenInlineSig := map[string]bool{}
+	recordExtMethods := func(it *types.Interface) {
+		for i := 0; i < it.NumMethods(); i++ {
+			m := it.Method(i)
+			if sig, ok := m.Type().(*types.Signature); ok {
+				extMethodSigs[m.Name()] = append(extMethodSigs[m.Name()], sig)
+			}
+		}
+	}
 	var walk func(p *packages.Package)
 	walk = func(p *packages.Package) {
 		if p == nil || seenPkg[p] {
@@ -1115,18 +1329,40 @@ func (b *builder) interfacesByFirstMethod() map[string][]*types.Interface {
 		if tp != nil && !seenTypes[tp] {
 			seenTypes[tp] = true
 			scope := tp.Scope()
+			inlineSeen := map[types.Type]bool{}
 			for _, name := range scope.Names() {
-				tn, ok := scope.Lookup(name).(*types.TypeName)
-				if !ok {
+				obj := scope.Lookup(name)
+				if !isProj && !obj.Exported() {
 					continue
 				}
-				if !isProj && !tn.Exported() {
-					continue
-				}
-				if it, ok := tn.Type().Underlying().(*types.Interface); ok && it.IsMethodSet() && it.NumMethods() > 0 && !seenIface[it] {
-					seenIface[it] = true
-					first := it.Method(0).Name()
-					out[first] = append(out[first], it)
+				switch o := obj.(type) {
+				case *types.TypeName:
+					if it, ok := o.Type().Underlying().(*types.Interface); ok && it.IsMethodSet() && it.NumMethods() > 0 && !seenIface[it] {
+						seenIface[it] = true
+						first := it.Method(0).Name()
+						out[first] = append(out[first], it)
+						if !isProj {
+							recordExtMethods(it)
+						}
+					}
+					if !isProj {
+						collectInlineInterfaces(o.Type().Underlying(), 0, inlineSeen, out, seenInlineSig)
+						if named, ok := o.Type().(*types.Named); ok {
+							for i := 0; i < named.NumMethods(); i++ {
+								if m := named.Method(i); m.Exported() {
+									collectInlineInterfaces(m.Type(), 0, inlineSeen, out, seenInlineSig)
+								}
+							}
+						}
+					}
+				case *types.Func:
+					if !isProj {
+						collectInlineInterfaces(o.Type(), 0, inlineSeen, out, seenInlineSig)
+					}
+				case *types.Var:
+					if !isProj {
+						collectInlineInterfaces(o.Type(), 0, inlineSeen, out, seenInlineSig)
+					}
 				}
 			}
 		}
@@ -1137,7 +1373,23 @@ func (b *builder) interfacesByFirstMethod() map[string][]*types.Interface {
 	for _, p := range b.ld.Pkgs {
 		walk(p)
 	}
-	return out
+	for _, it := range b.extInstIfaces {
+		if it != nil && it.IsMethodSet() && it.NumMethods() > 0 && !seenIface[it] {
+			seenIface[it] = true
+			out[it.Method(0).Name()] = append(out[it.Method(0).Name()], it)
+			recordExtMethods(it)
+		}
+	}
+	for _, it := range b.inlineIfaces {
+		if it != nil && it.IsMethodSet() && it.NumMethods() > 0 {
+			sig := it.String()
+			if !seenInlineSig[sig] {
+				seenInlineSig[sig] = true
+				out[it.Method(0).Name()] = append(out[it.Method(0).Name()], it)
+			}
+		}
+	}
+	return out, extMethodSigs
 }
 
 // creditInterfaces keeps an interface and its contract alive when the
@@ -1178,14 +1430,46 @@ func (b *builder) creditInterfaces() {
 			b.recordUse(UseSite{Key: mKey, Kind: "iface", SelfPackage: true})
 		}
 	}
-	// Implementor methods are callable through the interface, so credit them.
+	// Implementor methods are callable through the interface, so credit them
+	// (resolving promoted methods declared on embedded structs as well).
 	for ifaceKey, types_ := range implementors {
 		sigs := b.interfaceMethodNames(ifaceKey)
 		for _, typeKey := range types_ {
+			var mset *types.MethodSet
+			var ownerPkg *types.Package
+			var ownerType types.Type
+			if pt, ok := b.projectType(typeKey.Pkg(), typeKey.Name()); ok {
+				ownerType = pt
+				mset = types.NewMethodSet(types.NewPointer(pt))
+				if named, ok := namedOf(pt); ok && named.Obj() != nil {
+					ownerPkg = named.Obj().Pkg()
+				}
+			}
 			for name := range sigs {
 				mKey := MakeKey(KindMethod, typeKey.Pkg(), typeKey.Name(), name)
 				if _, ok := b.proj.Entities[mKey]; ok {
 					b.recordUse(UseSite{Key: mKey, Kind: "iface", SelfPackage: true})
+				}
+				if mset != nil {
+					sel := mset.Lookup(ownerPkg, name)
+					if sel == nil {
+						sel = mset.Lookup(nil, name)
+					}
+					if sel != nil {
+						if fn, ok := sel.Obj().(*types.Func); ok {
+							if k, ok := b.resolveObjKey(fn); ok && k != mKey {
+								b.recordUse(UseSite{Key: k, Kind: "iface", SelfPackage: true})
+							}
+						}
+						idx := sel.Index()
+						if len(idx) >= 2 && ownerType != nil {
+							if st := structOf(ownerType); st != nil && idx[0] < st.NumFields() {
+								if fKey, ok := b.resolveObjKey(st.Field(idx[0])); ok {
+									b.recordUse(UseSite{Key: fKey, Kind: "embed", SelfPackage: true})
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1341,7 +1625,7 @@ func (b *builder) scanReflectCalls(entry *loader.FileEntry) {
 		if obj == nil || obj.Pkg() == nil {
 			return true
 		}
-		if !reflectCodecs[obj.Pkg().Path()] || !reflectFuncs[sel.Sel.Name] {
+		if !isReflectiveExternalCall(obj, sel.Sel.Name) {
 			return true
 		}
 		b.proj.ReflectivePkgs[entry.Pkg.PkgPath] = true
@@ -1364,45 +1648,51 @@ func (b *builder) creditReflection() {
 		}
 		b.reflectScanned = true
 	}
-	if len(b.proj.ReflectivePkgs) > 0 {
-		seen := map[Key]bool{}
-		for _, pkg := range b.ld.Pkgs {
-			if pkg.Types == nil || !b.ld.IsProjectPkg(pkg) {
+	hasAnyReflectPkg := len(b.proj.ReflectivePkgs) > 0
+	seen := map[Key]bool{}
+	for _, pkg := range b.ld.Pkgs {
+		if pkg.Types == nil || !b.ld.IsProjectPkg(pkg) {
+			continue
+		}
+		scope := pkg.Types.Scope()
+		for _, name := range scope.Names() {
+			obj, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || obj.Pkg() != pkg.Types {
 				continue
 			}
-			scope := pkg.Types.Scope()
-			for _, name := range scope.Names() {
-				obj, ok := scope.Lookup(name).(*types.TypeName)
-				if !ok || obj.Pkg() != pkg.Types {
-					continue
+			st, ok := obj.Type().Underlying().(*types.Struct)
+			if !ok {
+				continue
+			}
+			typeKey := MakeKey(KindType, obj.Pkg().Path(), "", obj.Name())
+			if seen[typeKey] {
+				continue
+			}
+			seen[typeKey] = true
+			if b.proj.Entity(typeKey) == nil {
+				continue
+			}
+			if len(b.proj.LiveUses(typeKey)) == 0 && !b.proj.InterfaceSatisfied[typeKey] {
+				continue
+			}
+			hasKnownTag := false
+			hasAnyTag := false
+			for i := 0; i < st.NumFields(); i++ {
+				fld := st.Field(i)
+				tag := st.Tag(i)
+				if hasKnownReflectTag(tag) {
+					hasKnownTag = true
+					break
 				}
-				st, ok := obj.Type().Underlying().(*types.Struct)
-				if !ok {
-					continue
-				}
-				typeKey := MakeKey(KindType, obj.Pkg().Path(), "", obj.Name())
-				if seen[typeKey] {
-					continue
-				}
-				seen[typeKey] = true
-				if b.proj.Entity(typeKey) == nil {
-					continue
-				}
-				if len(b.proj.LiveUses(typeKey)) == 0 && !b.proj.InterfaceSatisfied[typeKey] {
-					continue
-				}
-				hasTag := false
-				for i := 0; i < st.NumFields(); i++ {
-					fld := st.Field(i)
+				if hasAnyReflectPkg {
 					fKey := MakeKey(KindField, obj.Pkg().Path(), obj.Name(), fld.Name())
 					if ent := b.proj.Entity(fKey); ent != nil && ent.Field != nil && len(ent.Field.TagNames) > 0 {
-						hasTag = true
-						break
+						hasAnyTag = true
 					}
 				}
-				if hasTag {
-					b.creditFieldsOf(obj.Type(), obj.Pkg().Path())
-				}
+			}
+			if hasKnownTag || (hasAnyReflectPkg && hasAnyTag) {
+				b.creditFieldsOf(obj.Type(), obj.Pkg().Path())
 			}
 		}
 	}
@@ -1446,6 +1736,26 @@ func (b *builder) creditEmbeddedFields() {
 				fKey := MakeKey(KindField, obj.Pkg().Path(), obj.Name(), st.Field(idx[0]).Name())
 				if b.proj.Entity(fKey) != nil {
 					// Contained by the struct, so the field is only as live as it.
+					b.recordUse(UseSite{Key: fKey, Kind: "embed", SelfPackage: true, ContainingKey: typeKey})
+				}
+			}
+			// Embedded external structs/interfaces (e.g., gorm.Model,
+			// metav1.ObjectMeta, protoimpl.MessageState) contribute schema/wire
+			// fields or markers even when they promote zero methods.
+			for i := 0; i < st.NumFields(); i++ {
+				fld := st.Field(i)
+				if !fld.Embedded() {
+					continue
+				}
+				named, ok := namedOf(fld.Type())
+				if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+					continue
+				}
+				if b.isProjectPkgPath(named.Obj().Pkg().Path()) {
+					continue
+				}
+				fKey := MakeKey(KindField, obj.Pkg().Path(), obj.Name(), fld.Name())
+				if b.proj.Entity(fKey) != nil {
 					b.recordUse(UseSite{Key: fKey, Kind: "embed", SelfPackage: true, ContainingKey: typeKey})
 				}
 			}
@@ -1502,7 +1812,12 @@ func (b *builder) creditRecurse(t types.Type, viaPkg string, seen map[*types.Nam
 		if key, ok := b.resolveObjKey(x.Obj()); ok {
 			b.recordUse(UseSite{Key: key, Kind: "tag", SelfPackage: true})
 		}
-		// An alias resolves to the referenced named type.
+		// Instantiated generic named types (e.g., exthttp.Response[MyDTO]):
+		// recurse into concrete type arguments before jumping to the generic origin.
+		for i := 0; i < x.TypeArgs().Len(); i++ {
+			b.creditRecurse(x.TypeArgs().At(i), viaPkg, seen, depth+1)
+		}
+		// An alias or instantiated type resolves to the referenced named type.
 		obj := x.Obj()
 		if obj.Type() != x {
 			b.creditRecurse(obj.Type(), viaPkg, seen, depth)
@@ -1528,11 +1843,15 @@ func (b *builder) creditStructFields(st *types.Struct, viaPkg string) {
 	b.proj.ReflectivePkgs[viaPkg] = true
 	for i := 0; i < st.NumFields(); i++ {
 		fld := st.Field(i)
-		if !fld.Exported() {
-			continue
-		}
 		if isTagExcluded(st.Tag(i)) {
 			continue
+		}
+		if !fld.Exported() {
+			// Go's encoding/json and other codecs serialize exported fields
+			// promoted through unexported embedded structs.
+			if !fld.Embedded() || !structHasExportedSerializableField(fld.Type(), nil) {
+				continue
+			}
 		}
 		if key, ok := b.resolveObjKey(fld); ok {
 			b.recordUse(UseSite{Key: key, Kind: "tag", SelfPackage: true})
@@ -1696,9 +2015,23 @@ func (b *builder) collectDeclSyntax(e *loader.FileEntry, ff *FileFacts, decl ast
 
 func extractPrivateTypeCandidates(decl ast.Node) []string {
 	var exprs []ast.Expr
+	typeParams := map[string]bool{}
+	collectTypeParams := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, fld := range fl.List {
+			for _, nm := range fld.Names {
+				if nm != nil {
+					typeParams[nm.Name] = true
+				}
+			}
+		}
+	}
 	switch node := decl.(type) {
 	case *ast.FuncDecl:
 		if node.Type != nil {
+			collectTypeParams(node.Type.TypeParams)
 			if node.Type.Params != nil {
 				for _, fld := range node.Type.Params.List {
 					exprs = append(exprs, fld.Type)
@@ -1711,6 +2044,7 @@ func extractPrivateTypeCandidates(decl ast.Node) []string {
 			}
 		}
 	case *ast.TypeSpec:
+		collectTypeParams(node.TypeParams)
 		if st, ok := node.Type.(*ast.StructType); ok && st.Fields != nil {
 			for _, fld := range st.Fields.List {
 				isExp := len(fld.Names) == 0
@@ -1734,19 +2068,10 @@ func extractPrivateTypeCandidates(decl ast.Node) []string {
 	}
 	var out []string
 	for _, expr := range exprs {
-		if expr == nil {
-			continue
-		}
-		ast.Inspect(expr, func(n ast.Node) bool {
-			switch t := n.(type) {
-			case *ast.SelectorExpr:
-				return false
-			case *ast.Ident:
-				if !ast.IsExported(t.Name) {
-					out = append(out, t.Name)
-				}
+		WalkTypeExprIdents(expr, func(name string) {
+			if !ast.IsExported(name) && !typeParams[name] {
+				out = append(out, name)
 			}
-			return true
 		})
 	}
 	return out

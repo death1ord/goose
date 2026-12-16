@@ -262,6 +262,20 @@ type Project struct {
 	InterfaceSatisfied map[Key]bool
 	// ReflectivePkgs marks packages that pass types to reflect-based codecs.
 	ReflectivePkgs map[string]bool
+	// SignatureTypes maps an exported entity key to project-local type/interface
+	// keys referenced in its public signature or exported struct fields, enabling
+	// transitive public-API propagation across packages.
+	SignatureTypes map[Key][]Key
+	// EmbeddedTypes maps a struct type key to embedded project-local struct type
+	// keys (including unexported embedded structs promoting exported methods).
+	EmbeddedTypes map[Key][]Key
+	// UsedAsFuncVal marks functions/methods passed as function values (callbacks)
+	// rather than only directly invoked, so signature-mandated parameters are not
+	// flagged as unused-parameter.
+	UsedAsFuncVal map[Key]bool
+	// ExternalIfaceMethods marks project interface method keys whose signature
+	// matches a loaded external or well-known Go structural interface method.
+	ExternalIfaceMethods map[Key]bool
 	// SkippedFiles holds module-relative paths over the size guard: their
 	// uses and imports count, their declarations are never analyzed and they
 	// are dropped from NonTestFiles enumeration for dupes and health.
@@ -272,14 +286,16 @@ type Project struct {
 
 // ModuleInfo restates loader.Module so facts has no import cycle concerns.
 type ModuleInfo struct {
-	Path             string
-	Dir              string
-	Requires         []string
-	Replaces         []string
-	Vendor           bool
-	WorkFile         string
-	Workspaces       []string
-	WorkspaceModules []ModuleInfo
+	Path              string
+	Dir               string
+	Requires          []string
+	Replaces          []string
+	Tools             []string
+	TransitiveModules []string
+	Vendor            bool
+	WorkFile          string
+	Workspaces        []string
+	WorkspaceModules  []ModuleInfo
 }
 
 // Entity returns the named entity or nil.

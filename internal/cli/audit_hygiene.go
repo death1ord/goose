@@ -18,8 +18,8 @@ import (
 var (
 	diffHunkNewLineRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 	suppressionLineRe = regexp.MustCompile(`//\s*(?:goose|fallow)-ignore-(?:next-line|file|start)\b`)
-	testSkipCallRe    = regexp.MustCompile(`\b\w+\.(?:Skip|Skipf|SkipNow)\s*\(`)
-	testAssertCallRe  = regexp.MustCompile(`\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|(?:assert|require)\.[A-Z]\w*)\s*\(`)
+	testSkipCallRe    = regexp.MustCompile(`\b(?:t|b|tb|f|suite)\.(?:Skip|Skipf|SkipNow)\s*\(`)
+	testAssertCallRe  = regexp.MustCompile(`\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|(?:assert|require|qt|is|check|testutil)\.[A-Z]\w*|cmp\.Diff|Expect\s*\()`)
 	testOnlyBranchRe  = regexp.MustCompile(`\b(?:testing\.Testing\s*\(|flag\.Lookup\s*\(\s*"test\.v"\s*\))`)
 )
 
@@ -166,8 +166,14 @@ func checkWeakenedTests(cfg *config.Config, rel string, fd *fileDiffLines) []*re
 	var out []*report.Finding
 	skipOcc := 0
 	addedAssertions := 0
-	for _, nl := range fd.added {
+	for i, nl := range fd.added {
 		if testSkipCallRe.MatchString(nl.text) {
+			// Guarded `if testing.Short() { t.Skip(...) }` is standard Go test hygiene, not weakening.
+			guardedShort := strings.Contains(nl.text, "testing.Short()") ||
+				(i > 0 && fd.added[i-1].line == nl.line-1 && strings.Contains(fd.added[i-1].text, "testing.Short()"))
+			if guardedShort {
+				continue
+			}
 			fp := report.Fingerprint("weakened-tests", rel, "skip", strconv.Itoa(skipOcc))
 			skipOcc++
 			out = append(out, &report.Finding{

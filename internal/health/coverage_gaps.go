@@ -115,6 +115,19 @@ func computeCoverageGaps(p *facts.Project, cfg *config.Config) *CoverageGaps {
 		if cfg.RuleSeverity("coverage-gaps", ff.Rel) == config.Off {
 			continue
 		}
+		// Pure type/interface/const declaration files with zero functions or
+		// methods have no executable statements to cover in unit tests.
+		hasExecutable := false
+		for _, key := range ff.Entities {
+			e := p.Entities[key]
+			if e != nil && !e.Local && !e.InterfaceMethod && (e.Kind == facts.KindFunc || e.Kind == facts.KindMethod) {
+				hasExecutable = true
+				break
+			}
+		}
+		if !hasExecutable {
+			continue
+		}
 		runtimeFiles++
 		if reach[ff.Path] {
 			covered++
@@ -129,6 +142,10 @@ func computeCoverageGaps(p *facts.Project, cfg *config.Config) *CoverageGaps {
 			switch e.Kind {
 			case facts.KindFunc, facts.KindMethod, facts.KindVar, facts.KindConst:
 				valueExports++
+			default:
+				// Pure type, interface, and struct-field declarations are not
+				// directly testable runtime exports.
+				continue
 			}
 			if !referencedFromReachable(p, reach, key) {
 				exports = append(exports, UntestedExport{

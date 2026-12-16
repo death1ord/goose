@@ -180,8 +180,10 @@ func computeStructPadding(st *types.Struct) (actual, optimal int64) {
 	fields := make([]*types.Var, st.NumFields())
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
-		// Zero-sized trailing fields or blank padding fields (`_ [4]byte`) are intentional.
-		if f.Name() == "_" {
+		// Zero-sized trailing fields, blank padding fields (`_ [4]byte`), or
+		// explicit cache-line padding (e.g., golang.org/x/sys/cpu.CacheLinePad)
+		// are intentional and must not be reordered.
+		if f.Name() == "_" || isCacheLinePadType(f.Type()) {
 			return actual, actual
 		}
 		fields[i] = types.NewField(f.Pos(), f.Pkg(), f.Name(), f.Type(), f.Embedded())
@@ -197,6 +199,17 @@ func computeStructPadding(st *types.Struct) (actual, optimal int64) {
 	optStruct := types.NewStruct(fields, nil)
 	optimal = stdSizes64.Sizeof(optStruct)
 	return actual, optimal
+}
+
+func isCacheLinePadType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.Obj() == nil {
+		return false
+	}
+	return named.Obj().Name() == "CacheLinePad"
 }
 
 // populateContainingKeys assigns ContainingKey on every recorded UseSite based
@@ -308,7 +321,7 @@ func (b *builder) creditInactiveBuildTagFiles() {
 				if uerr != nil {
 					continue
 				}
-				alias := filepath.Base(ipath)
+				alias := defaultImportAlias(ipath)
 				if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
 					alias = imp.Name.Name
 				}
@@ -333,6 +346,37 @@ func (b *builder) creditInactiveBuildTagFiles() {
 			})
 		}
 	}
+}
+
+func defaultImportAlias(ipath string) string {
+	parts := strings.Split(ipath, "/")
+	if len(parts) == 0 {
+		return ""
+	}
+	last := parts[len(parts)-1]
+	// Handle /v2, /v3 semantic import versioning paths.
+	if len(last) >= 2 && last[0] == 'v' && isAllASCII(last[1:]) && len(parts) >= 2 {
+		last = parts[len(parts)-2]
+	}
+	if idx := strings.Index(last, "."); idx > 0 {
+		last = last[:idx]
+	}
+	if idx := strings.LastIndex(last, "-"); idx >= 0 && idx+1 < len(last) {
+		last = last[idx+1:]
+	}
+	return last
+}
+
+func isAllASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *builder) creditSymbolByName(targetPkg, name, fromFile, fromPkg string, fromTest bool) {
@@ -549,7 +593,7 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 				}
 			}
 			for _, arg := range x.Args {
-				if id, ok := arg.(*ast.Ident); ok {
+				if id := unwrapEscapeIdent(arg, info); id != nil {
 					if obj := info.Uses[id]; obj != nil {
 						escapedObjs[obj] = true
 					}
@@ -562,7 +606,7 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 			}
 		case *ast.ReturnStmt:
 			for _, res := range x.Results {
-				if id, ok := res.(*ast.Ident); ok {
+				if id := unwrapEscapeIdent(res, info); id != nil {
 					if obj := info.Uses[id]; obj != nil {
 						escapedObjs[obj] = true
 					}
@@ -573,11 +617,22 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 					}
 				}
 			}
+		case *ast.SendStmt:
+			if id := unwrapEscapeIdent(x.Value, info); id != nil {
+				if obj := info.Uses[id]; obj != nil {
+					escapedObjs[obj] = true
+				}
+			}
+			if sel, ok := x.Value.(*ast.SelectorExpr); ok && isResourceSelectorReturnEscape(sel, info) {
+				if rootObj := rootIdentObj(sel, info); rootObj != nil {
+					escapedObjs[rootObj] = true
+				}
+			}
 		case *ast.AssignStmt:
 			// Assigning cancel to a struct field or map escapes it.
 			for i, lhs := range x.Lhs {
 				if _, isIdent := lhs.(*ast.Ident); !isIdent && i < len(x.Rhs) {
-					if id, ok := x.Rhs[i].(*ast.Ident); ok {
+					if id := unwrapEscapeIdent(x.Rhs[i], info); id != nil {
 						if obj := info.Uses[id]; obj != nil {
 							escapedObjs[obj] = true
 						}
@@ -590,7 +645,7 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					elt = kv.Value
 				}
-				if id, ok := elt.(*ast.Ident); ok {
+				if id := unwrapEscapeIdent(elt, info); id != nil {
 					if obj := info.Uses[id]; obj != nil {
 						escapedObjs[obj] = true
 					}
@@ -667,8 +722,10 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 				if obj == nil {
 					obj = info.Uses[resIdent]
 				}
-				// A ResponseRecorder's Result has an in-memory body: nothing to leak.
-				inMemory := calleePkg == "net/http/httptest" && calleeName == "Result"
+				// A ResponseRecorder's Result (or test HTTP mock/recorder helper)
+				// has an in-memory body: nothing to leak.
+				inMemory := (calleePkg == "net/http/httptest" && calleeName == "Result") ||
+					(ff.InTest && isTestHTTPMockHelper(calleePkg, calleeName))
 				if obj != nil && !closedObjs[obj] && !escapedObjs[obj] && !inMemory {
 					tStr := obj.Type().String()
 					if tStr == "*net/http.Response" {
@@ -696,6 +753,47 @@ func (b *builder) checkContextAndResourceLeaks(fn *ast.FuncDecl, fnName string, 
 // isResourceSelectorReturnEscape returns true when returning a selector like
 // `resp.Body` (whose type implements io.Closer or is a cancel func) transfers
 // ownership to the caller, while returning `resp.StatusCode` (int) does NOT.
+func unwrapEscapeIdent(expr ast.Expr, info *types.Info) *ast.Ident {
+	for expr != nil {
+		switch x := expr.(type) {
+		case *ast.Ident:
+			return x
+		case *ast.ParenExpr:
+			expr = x.X
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				expr = x.X
+			} else {
+				return nil
+			}
+		case *ast.CallExpr:
+			// Unwrap type conversions such as any(cancel) or context.CancelFunc(cancel).
+			if info != nil && len(x.Args) == 1 && info.Types[x.Fun].IsType() {
+				expr = x.Args[0]
+			} else {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func isTestHTTPMockHelper(pkgPath, name string) bool {
+	lowerPkg := strings.ToLower(pkgPath)
+	if strings.Contains(lowerPkg, "httptest") || strings.Contains(lowerPkg, "httpmock") {
+		return true
+	}
+	lowerName := strings.ToLower(name)
+	for _, kw := range []string{"mock", "fake", "stub", "record"} {
+		if strings.Contains(lowerName, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func isResourceSelectorReturnEscape(sel *ast.SelectorExpr, info *types.Info) bool {
 	if sel == nil || info == nil {
 		return false
@@ -1017,8 +1115,10 @@ func checkNilErrReturn(ret *ast.ReturnStmt, mayBeNil map[types.Object]bool, resu
 			}
 			continue
 		}
-		// Direct typed-nil conversion: return (*MyErr)(nil)
-		if call, ok := res.(*ast.CallExpr); ok && len(call.Args) == 1 && isNilExpr(call.Args[0], info) {
+		// Direct typed-nil conversion: return (*MyErr)(nil).
+		// Must verify call.Fun is a type (conversion), NOT a 1-arg function call
+		// like ext.NewError(nil) that returns a non-nil pointer.
+		if call, ok := res.(*ast.CallExpr); ok && len(call.Args) == 1 && info.Types[call.Fun].IsType() && isNilExpr(call.Args[0], info) {
 			if t := info.TypeOf(call); t != nil {
 				if _, isPtr := types.Unalias(t).(*types.Pointer); isPtr {
 					pos := fset.Position(call.Pos())
@@ -1052,7 +1152,7 @@ func isNilExpr(expr ast.Expr, info *types.Info) bool {
 	case *ast.Ident:
 		return x.Name == "nil"
 	case *ast.CallExpr:
-		if len(x.Args) == 1 && isNilExpr(x.Args[0], info) {
+		if len(x.Args) == 1 && info != nil && info.Types[x.Fun].IsType() && isNilExpr(x.Args[0], info) {
 			return true
 		}
 	case *ast.ParenExpr:
@@ -1139,16 +1239,24 @@ func (b *builder) checkKeyValueIssues(kv *ast.KeyValueExpr, ff *FileFacts, info 
 	if !ok || id == nil {
 		return
 	}
-	// Check InsecureSkipVerify: true
+	// Check InsecureSkipVerify: true (only on crypto/tls.Config when type info is available).
 	if id.Name == "InsecureSkipVerify" {
 		if valId, ok := kv.Value.(*ast.Ident); ok && valId.Name == "true" {
-			pos := fset.Position(kv.Pos())
-			ff.GoIssues = append(ff.GoIssues, GoIssue{
-				Kind: "security-sink", Rule: "security-sink", Symbol: "InsecureSkipVerify",
-				Line: pos.Line, Col: pos.Column - 1,
-				Message: "TLS configuration sets InsecureSkipVerify: true, disabling certificate verification",
-				Extra:   map[string]string{"sink": "crypto/tls.InsecureSkipVerify"},
-			})
+			isTLSConfig := true
+			if info != nil {
+				if fldObj := info.Uses[id]; fldObj != nil && fldObj.Pkg() != nil && fldObj.Pkg().Path() != "crypto/tls" {
+					isTLSConfig = false
+				}
+			}
+			if isTLSConfig {
+				pos := fset.Position(kv.Pos())
+				ff.GoIssues = append(ff.GoIssues, GoIssue{
+					Kind: "security-sink", Rule: "security-sink", Symbol: "InsecureSkipVerify",
+					Line: pos.Line, Col: pos.Column - 1,
+					Message: "TLS configuration sets InsecureSkipVerify: true, disabling certificate verification",
+					Extra:   map[string]string{"sink": "crypto/tls.InsecureSkipVerify"},
+				})
+			}
 		}
 	}
 	if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {

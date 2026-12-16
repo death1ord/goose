@@ -36,7 +36,7 @@
 ## Why `goose`?
 
 - **Four engines in one pass:** Runs **dead-code & Go perf**, **architecture**, **health & complexity**, and **code duplication** together when you run bare `goose`.
-- **Real Go semantics, low noise:** Uses `go/ast`, `go/types`, and `go/packages` — automatically recognizes `main` vs library modules, `go.work` workspaces, build tags (`--tags`), embedded-method fields, reflection codecs (`json`/`xml`/`yaml`/`gob`), and interface satisfaction across stdlib, third-party modules, and `_test.go` variants.
+- **Real Go semantics, polyrepo-safe:** Uses `go/ast`, `go/types`, and `go/packages` — understands `main` vs library modules (ignoring auxiliary `examples/`/`tools/`/`scripts/`/`hack/` mains), hybrid `--polyrepo` repos, `go.work` workspaces, Go 1.24 `tool` directives, transitive MVS/CVE pins, build tags (`--tags`), embedded-method & data structs, reflection codecs & struct tags (`json`/`xml`/`yaml`/`toml`/`gorm`/`db`/`validate`/`mapstructure`/etc.), and generic/structural interface satisfaction across stdlib, third-party modules, and `_test.go` variants.
 - **Fast & memory-bounded on large repos:** Streams package type-checking in bounded concurrent waves using export-data dependencies (keeping AST + `TypesInfo` memory bounded to `O(4 packages)` instead of the entire repository) with a commit-aware snapshot cache.
 - **Built for automation & AI agents:** Stable line-free `finding_id`s, 14 output formats (JSON, SARIF, CodeClimate, GitHub/GitLab PR reviews), safe `goose fix` with test-compile verification and per-file rollback, and a native stdio MCP server (`goose mcp`).
 
@@ -93,14 +93,14 @@ Add to your agent's MCP config (Antigravity, Claude Code, Cursor, etc.):
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `goose_check_all` | Run all 4 engines in one shared pass | `root`, `production`, `tags`, `pprof`, `changed_since`, `path`, `no_cache` |
-| `goose_dead_code` | Dead code, Go hazards, and 18 perf rules | `root`, `production`, `tags`, `pprof`, `include_entry_exports`, `changed_since` |
+| `goose_check_all` | Run all 4 engines in one shared pass | `root`, `production`, `polyrepo`, `tags`, `pprof`, `changed_since`, `path`, `no_cache` |
+| `goose_dead_code` | Dead code, Go hazards, and 18 perf rules | `root`, `production`, `polyrepo`, `tags`, `pprof`, `include_entry_exports`, `changed_since` |
 | `goose_architecture` | Import cycles, zone boundaries, policy packs | `root`, `tags`, `cycles_only`, `boundaries_only`, `policy_only` |
-| `goose_health` | Complexity, CRAP, hotspots, coverage gaps, score | `root`, `production`, `tags`, `coverage_profile`, `coverage_gaps`, `pprof`, `top` |
+| `goose_health` | Complexity, CRAP, hotspots, coverage gaps, score | `root`, `production`, `polyrepo`, `tags`, `coverage_profile`, `coverage_gaps`, `pprof`, `top` |
 | `goose_dupes` | Token-level clone groups & clone families | `root`, `tags`, `mode`, `min_tokens`, `min_lines` |
-| `goose_audit` | Changed-file PR quality gate (`pass`/`warn`/`fail`) | `root`, `tags`, `base`, `brief` |
-| `goose_fix` | Preview (`dry_run: true`) or apply safe removals | `root`, `tags`, `dry_run`, `force` |
-| `goose_trace` | Explain why `path/file.go:Symbol` is live or dead | `target` (required), `root`, `tags` |
+| `goose_audit` | Changed-file PR quality gate (`pass`/`warn`/`fail`) | `root`, `polyrepo`, `tags`, `base`, `brief` |
+| `goose_fix` | Preview (`dry_run: true`) or apply safe removals | `root`, `polyrepo`, `tags`, `dry_run`, `force`, `fix_exports` |
+| `goose_trace` | Explain why `path/file.go:Symbol` is live or dead | `target` (required), `root`, `polyrepo`, `tags` |
 | `goose_explain` | Rule explanation and remediation instructions | `topic` (omit to list all rules) |
 
 ### Recommended Agent Loop & Machine Contract
@@ -140,10 +140,23 @@ Add to your agent's MCP config (Antigravity, Claude Code, Cursor, etc.):
 ### Safe Auto-Fix (`goose fix`)
 
 ```sh
-goose fix --dry-run        # Preview planned edits (no files modified)
-goose fix --yes            # Apply edits, compile packages + tests, roll back only failing files
-goose fix --yes --force    # Allow running with uncommitted git changes
+goose fix --dry-run                # Preview planned edits (no files modified)
+goose fix --yes                    # Apply edits, compile packages + tests, roll back only failing files
+goose fix --yes --force            # Allow running with uncommitted git changes
+goose fix --yes --fix-exports      # Opt in to auto-removing exported symbols/files outside internal/ and main
 ```
+
+By default, `goose fix` refuses to auto-delete exported symbols or files outside `internal/` and `main` packages so external polyrepo consumers aren't broken silently. Pass `--fix-exports` (or set `"fix": { "includeExports": true }` in config) to opt in.
+
+### Polyrepo & Hybrid Library/CLI Repos (`--polyrepo`)
+
+Pure library modules (including ones with auxiliary `examples/`, `tools/`, `scripts/`, or `hack/` `main` packages) are detected automatically. For hybrid repos that ship both `cmd/` binaries and importable public libraries consumed by other repositories, enable `--polyrepo` (or `"polyrepo": true` in `.gooserc.json`):
+
+```sh
+goose --polyrepo                   # Treat non-internal, non-cmd packages as public API roots
+```
+
+For fine-grained control, `publicPackages` also supports `!` negation globs (e.g. `["**", "!cmd/**", "!**/internal/**"]`), and exported types/interfaces referenced in a public package's signatures or embedded types are preserved transitively across the repo.
 
 ### Profile-Guided Hot-Path Weighting (`--pprof`)
 
@@ -204,12 +217,16 @@ goose health --group-by owner --group '@team/*,!@team/b'  # Filter groups
 
 ## Configuration
 
-`goose` walks upward for `.gooserc.json`, `.gooserc.jsonc`, `goose.json`, `goose.toml`, or `.goose.toml` (generate a starter file with `goose init`). Configs support `extends` chains, per-rule severities (`error` | `warn` | `off`), path `overrides`, `buildTags`, `publicPackages`, `boundaries`, `rulePacks`, and `health` thresholds:
+`goose` walks upward for `.gooserc.json`, `.gooserc.jsonc`, `goose.json`, `goose.toml`, or `.goose.toml` (generate a starter file with `goose init`). Configs support `extends` chains, per-rule severities (`error` | `warn` | `off`), path `overrides`, `polyrepo`, `buildTags`, `publicPackages` (including `!` negation globs), `fix.includeExports`, `boundaries`, `rulePacks`, and `health` thresholds:
 
 ```jsonc
 {
+  "polyrepo": true,
   "buildTags": ["integration"],
-  "publicPackages": ["github.com/acme/repo/pkg/**"],
+  "publicPackages": ["github.com/acme/repo/pkg/**", "!github.com/acme/repo/pkg/experimental/**"],
+  "fix": {
+    "includeExports": false
+  },
   "rules": {
     "unused-fields": "warn",
     "duplicate-exports": "off",
@@ -260,8 +277,8 @@ Stale or unmatched suppression comments are automatically flagged under `stale-s
 | `unused-exports` / `unused-unexported` | `error` | Exported or unexported functions/symbols with no live uses. |
 | `unused-types` / `unused-fields` / `unused-methods` | `error` | Unused types, struct fields, or methods not implied by any loaded interface. |
 | `unused-constants` / `unused-variables` | `error` | Unused package-level constants or variables. |
-| `unused-dependencies` / `unlisted-dependencies` / `unresolved-imports` | `error` | Direct `go.mod` requires never imported (respecting build tags like `go mod tidy`), unlisted imports, or unresolvable imports. |
-| `unused-test-dependencies` | `warn` | `go.mod` requires used only by `_test.go` files (under `--production`). |
+| `unused-dependencies` / `unlisted-dependencies` / `unresolved-imports` | `error` | Direct `go.mod` requires never imported (respecting build tags, Go 1.24 `tool` directives, and transitive MVS/CVE pins), unlisted imports, or unresolvable imports. |
+| `unused-test-dependencies` | `off` | Opt-in (`--production`): `go.mod` requires used only by `_test.go` files (disabled by default since Go `go.mod` has no `devDependencies`). |
 | `stale-suppressions` | `warn` | `goose-ignore-*` comments that no longer match any finding. |
 | `duplicate-exports`, `private-type-leaks`, `deprecated-exports-in-use`, `write-only-fields`, `write-only-variables`, `can-be-unexported`, `unused-interface-methods`, `unused-parameters`, `unused-receivers`, `struct-padding` | `off` | Opt-in dead-code, API hygiene, and struct layout checks. |
 
@@ -326,7 +343,7 @@ Run `goose explain <rule>` for detailed examples and remediation steps for any r
 
 | Group | Flags |
 | :--- | :--- |
-| **Scope &amp; Loading** | `-r, --root`, `-c, --config`, `--tags`, `--production`, `--include-entry-exports`, `--max-file-size`, `--threads`, `--no-cache` |
+| **Scope &amp; Loading** | `-r, --root`, `-c, --config`, `--tags`, `--production`, `--polyrepo`, `--include-entry-exports`, `--fix-exports` (`fix`), `--max-file-size`, `--threads`, `--no-cache` |
 | **Diff &amp; Grouping** | `--changed-since` (`--base`), `--diff-file`, `--diff-stdin`, `--group-by <owner\|directory\|package\|section>`, `--group <glob>` |
 | **Output &amp; Gating** | `-f, --format`, `--pretty`, `--quiet`, `--lean`, `--full-tables`, `--output-file`, `--sarif-file`, `--ci`, `--fail-on-issues`, `--min-severity`, `--min-score`, `--only`, `--skip` |
 | **Baselines** | `--baseline`, `--save-baseline`, `--fail-on-stale-baseline`, `--fail-on-baseline-growth`, `--baseline-base`, `--dead-code-baseline`, `--health-baseline`, `--dupes-baseline` |

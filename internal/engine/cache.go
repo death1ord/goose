@@ -27,7 +27,7 @@ import (
 	"github.com/death1ord/goose/internal/version"
 )
 
-const cacheSchemaVersion = "goose-facts-cache-v12"
+const cacheSchemaVersion = "goose-facts-cache-v13"
 
 var (
 	binFpOnce sync.Once
@@ -105,18 +105,22 @@ type cachedEntity struct {
 }
 
 type cachedSnapshot struct {
-	Module             facts.ModuleInfo
-	Files              map[string]*facts.FileFacts
-	Entities           map[facts.Key]*cachedEntity
-	Uses               map[facts.Key][]facts.UseSite
-	EntitySpans        map[facts.Key][]facts.Span
-	EntryPkgs          map[string]bool
-	InterfaceMethods   map[facts.Key][]facts.Key
-	InterfaceSatisfied map[facts.Key]bool
-	ReflectivePkgs     map[string]bool
-	SkippedFiles       map[string]bool
-	LoaderSkipped      []loader.SkippedFile
-	Tests              bool
+	Module               facts.ModuleInfo
+	Files                map[string]*facts.FileFacts
+	Entities             map[facts.Key]*cachedEntity
+	Uses                 map[facts.Key][]facts.UseSite
+	EntitySpans          map[facts.Key][]facts.Span
+	EntryPkgs            map[string]bool
+	InterfaceMethods     map[facts.Key][]facts.Key
+	InterfaceSatisfied   map[facts.Key]bool
+	ReflectivePkgs       map[string]bool
+	SignatureTypes       map[facts.Key][]facts.Key
+	EmbeddedTypes        map[facts.Key][]facts.Key
+	UsedAsFuncVal        map[facts.Key]bool
+	ExternalIfaceMethods map[facts.Key]bool
+	SkippedFiles         map[string]bool
+	LoaderSkipped        []loader.SkippedFile
+	Tests                bool
 }
 
 func resolveCacheDir(cfg *config.Config) string {
@@ -593,17 +597,21 @@ func loadCachedSnapshot(cacheDir, key string, maxAgeDays *int) (*loader.Loaded, 
 	}
 	fset := token.NewFileSet()
 	proj := &facts.Project{
-		Module:             snap.Module,
-		Files:              snap.Files,
-		Entities:           entities,
-		Uses:               snap.Uses,
-		EntitySpans:        snap.EntitySpans,
-		EntryPkgs:          snap.EntryPkgs,
-		InterfaceMethods:   snap.InterfaceMethods,
-		InterfaceSatisfied: snap.InterfaceSatisfied,
-		ReflectivePkgs:     snap.ReflectivePkgs,
-		SkippedFiles:       snap.SkippedFiles,
-		Fset:               fset,
+		Module:               snap.Module,
+		Files:                snap.Files,
+		Entities:             entities,
+		Uses:                 snap.Uses,
+		EntitySpans:          snap.EntitySpans,
+		EntryPkgs:            snap.EntryPkgs,
+		InterfaceMethods:     snap.InterfaceMethods,
+		InterfaceSatisfied:   snap.InterfaceSatisfied,
+		ReflectivePkgs:       snap.ReflectivePkgs,
+		SignatureTypes:       snap.SignatureTypes,
+		EmbeddedTypes:        snap.EmbeddedTypes,
+		UsedAsFuncVal:        snap.UsedAsFuncVal,
+		ExternalIfaceMethods: snap.ExternalIfaceMethods,
+		SkippedFiles:         snap.SkippedFiles,
+		Fset:                 fset,
 	}
 	if proj.Files == nil {
 		proj.Files = map[string]*facts.FileFacts{}
@@ -626,25 +634,50 @@ func loadCachedSnapshot(cacheDir, key string, maxAgeDays *int) (*loader.Loaded, 
 	if proj.ReflectivePkgs == nil {
 		proj.ReflectivePkgs = map[string]bool{}
 	}
+	if proj.SignatureTypes == nil {
+		proj.SignatureTypes = map[facts.Key][]facts.Key{}
+	}
+	if proj.EmbeddedTypes == nil {
+		proj.EmbeddedTypes = map[facts.Key][]facts.Key{}
+	}
+	if proj.UsedAsFuncVal == nil {
+		proj.UsedAsFuncVal = map[facts.Key]bool{}
+	}
+	if proj.ExternalIfaceMethods == nil {
+		proj.ExternalIfaceMethods = map[facts.Key]bool{}
+	}
 	if proj.SkippedFiles == nil {
 		proj.SkippedFiles = map[string]bool{}
 	}
 	ld := &loader.Loaded{
-		Fset: setFset(fset),
-		Module: loader.Module{
-			Path:       snap.Module.Path,
-			Dir:        snap.Module.Dir,
-			Requires:   snap.Module.Requires,
-			Replaces:   snap.Module.Replaces,
-			Vendor:     snap.Module.Vendor,
-			WorkFile:   snap.Module.WorkFile,
-			Workspaces: snap.Module.Workspaces,
-		},
+		Fset:         setFset(fset),
+		Module:       loaderModuleFromFacts(snap.Module),
 		Tests:        snap.Tests,
 		Files:        map[string]*loader.FileEntry{},
 		SkippedFiles: snap.LoaderSkipped,
 	}
 	return ld, proj, true
+}
+
+func loaderModuleFromFacts(m facts.ModuleInfo) loader.Module {
+	lm := loader.Module{
+		Path:              m.Path,
+		Dir:               m.Dir,
+		Requires:          m.Requires,
+		Replaces:          m.Replaces,
+		Tools:             m.Tools,
+		TransitiveModules: m.TransitiveModules,
+		Vendor:            m.Vendor,
+		WorkFile:          m.WorkFile,
+		Workspaces:        m.Workspaces,
+	}
+	if len(m.WorkspaceModules) > 0 {
+		lm.WorkspaceModules = make([]loader.Module, len(m.WorkspaceModules))
+		for i, sub := range m.WorkspaceModules {
+			lm.WorkspaceModules[i] = loaderModuleFromFacts(sub)
+		}
+	}
+	return lm
 }
 
 func setFset(fset *token.FileSet) *token.FileSet {
@@ -707,18 +740,22 @@ func saveCachedSnapshot(cacheDir, key string, ld *loader.Loaded, proj *facts.Pro
 		}
 	}
 	snap := cachedSnapshot{
-		Module:             proj.Module,
-		Files:              proj.Files,
-		Entities:           entities,
-		Uses:               proj.Uses,
-		EntitySpans:        proj.EntitySpans,
-		EntryPkgs:          proj.EntryPkgs,
-		InterfaceMethods:   proj.InterfaceMethods,
-		InterfaceSatisfied: proj.InterfaceSatisfied,
-		ReflectivePkgs:     proj.ReflectivePkgs,
-		SkippedFiles:       proj.SkippedFiles,
-		LoaderSkipped:      ld.SkippedFiles,
-		Tests:              ld.Tests,
+		Module:               proj.Module,
+		Files:                proj.Files,
+		Entities:             entities,
+		Uses:                 proj.Uses,
+		EntitySpans:          proj.EntitySpans,
+		EntryPkgs:            proj.EntryPkgs,
+		InterfaceMethods:     proj.InterfaceMethods,
+		InterfaceSatisfied:   proj.InterfaceSatisfied,
+		ReflectivePkgs:       proj.ReflectivePkgs,
+		SignatureTypes:       proj.SignatureTypes,
+		EmbeddedTypes:        proj.EmbeddedTypes,
+		UsedAsFuncVal:        proj.UsedAsFuncVal,
+		ExternalIfaceMethods: proj.ExternalIfaceMethods,
+		SkippedFiles:         proj.SkippedFiles,
+		LoaderSkipped:        ld.SkippedFiles,
+		Tests:                ld.Tests,
 	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(&snap); err != nil {
