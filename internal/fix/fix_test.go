@@ -415,3 +415,26 @@ func TestApplyInRootlessGoWork(t *testing.T) {
 		t.Errorf("DeadInModB should have been removed:\n%s", string(after))
 	}
 }
+
+func TestBuildModuleCompilesNestedModules(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":           "module example.com/app\n\ngo 1.24\n",
+		"main.go":          "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New() }\n",
+		"notify/notify.go": "package notify\n\ntype Client struct{}\n\nfunc New() *Client { return &Client{} }\n",
+		"jobs/reminder/go.mod": "module example.com/app/jobs/reminder\n\ngo 1.24\n\n" +
+			"require example.com/app v0.0.0\n\nreplace example.com/app => ../..\n",
+		// SendReminder was removed from notify; only this nested module notices.
+		"jobs/reminder/main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New().SendReminder() }\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	t.Setenv("GOWORK", "")
+	err := buildModule(dir, nil)
+	if err == nil || !containsStr(err.Error(), "SendReminder") {
+		t.Fatalf("verification should build jobs/reminder and fail on SendReminder, got %v", err)
+	}
+}

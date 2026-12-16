@@ -199,6 +199,49 @@ func TestUnusedFileSuppressedByGooseIgnoreFile(t *testing.T) {
 	}
 }
 
+func TestNestedModuleUsesKeepRootSymbols(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":  "module example.com/app\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New().SendWelcome() }\n",
+		"notify/notify.go": `package notify
+
+type Client struct{}
+
+func New() *Client { return &Client{} }
+
+func (c *Client) SendWelcome() error { return nil }
+
+func (c *Client) SendReminder() error { return nil }
+
+func (c *Client) SendNever() error { return nil }
+`,
+		"jobs/reminder/go.mod": "module example.com/app/jobs/reminder\n\ngo 1.24\n\n" +
+			"require example.com/app v0.0.0\n\nreplace example.com/app => ../..\n",
+		"jobs/reminder/main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New().SendReminder() }\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	t.Setenv("GOWORK", "")
+	doc, _ := runAnalysis(t, dir)
+	var unused []string
+	for _, f := range doc.Visible() {
+		if f.Kind == "unused-method" {
+			sym, _ := f.Extra["symbol"].(string)
+			unused = append(unused, sym)
+		}
+	}
+	if len(unused) != 1 || !strings.Contains(unused[0], "SendNever") {
+		t.Errorf("want only SendNever unused; jobs/reminder uses SendReminder. Got %v", unused)
+	}
+}
+
 func TestDeprecatedExportsInUse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")

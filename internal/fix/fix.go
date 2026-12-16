@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/mod/modfile"
 
+	"github.com/death1ord/goose/internal/loader"
 	"github.com/death1ord/goose/internal/report"
 )
 
@@ -572,57 +573,46 @@ func collapseBlanks(lines []string) []string {
 // TestMain) nor fails on vet findings (as go vet does). The error carries the
 // compiler output.
 func buildModule(root string, buildTags []string) error {
-	pats := []string{"./..."}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		if workArgs := workspaceBuildPatterns(root); len(workArgs) > 0 {
-			pats = workArgs
+	// Build what the analysis loaded: the module or the go.work's modules, and
+	// each nested module that replaces this one, in its own directory.
+	mod, err := loader.FindModule(root)
+	if err != nil {
+		return err
+	}
+	type build struct {
+		dir  string
+		pats []string
+	}
+	builds := []build{{root, loader.LoadPatterns(root, mod)}}
+	if len(mod.Nested) > 0 {
+		builds[0].pats = []string{"./..."}
+		for _, dir := range mod.Nested {
+			builds = append(builds, build{dir, []string{"./..."}})
 		}
 	}
 	var tagArgs []string
 	if len(buildTags) > 0 {
 		tagArgs = []string{"-tags", strings.Join(buildTags, ",")}
 	}
-	for _, base := range [][]string{{"build"}, {"list", "-test", "-export"}} {
-		args := make([]string, 0, len(base)+len(tagArgs)+len(pats))
-		args = append(args, base...)
-		args = append(args, tagArgs...)
-		args = append(args, pats...)
-		cmd := exec.Command("go", args...)
-		cmd.Dir = root
-		var buf strings.Builder
-		cmd.Stderr = &buf // go list prints package paths on stdout; errors go to stderr
-		if err := cmd.Run(); err != nil {
-			if out := strings.TrimSpace(buf.String()); out != "" {
-				return errors.New(out)
+	for _, b := range builds {
+		for _, base := range [][]string{{"build"}, {"list", "-test", "-export"}} {
+			args := make([]string, 0, len(base)+len(tagArgs)+len(b.pats))
+			args = append(args, base...)
+			args = append(args, tagArgs...)
+			args = append(args, b.pats...)
+			cmd := exec.Command("go", args...)
+			cmd.Dir = b.dir
+			var buf strings.Builder
+			cmd.Stderr = &buf // go list prints package paths on stdout; errors go to stderr
+			if err := cmd.Run(); err != nil {
+				if out := strings.TrimSpace(buf.String()); out != "" {
+					return errors.New(out)
+				}
+				return err
 			}
-			return err
 		}
 	}
 	return nil
-}
-
-func workspaceBuildPatterns(root string) []string {
-	workPath := filepath.Join(root, "go.work")
-	data, err := os.ReadFile(workPath)
-	if err != nil {
-		return nil
-	}
-	wf, err := modfile.ParseWork(workPath, data, nil)
-	if err != nil || wf == nil {
-		return nil
-	}
-	var pats []string
-	for _, u := range wf.Use {
-		clean := filepath.ToSlash(filepath.Clean(u.Path))
-		if clean == "." || clean == "" {
-			pats = append(pats, "./...")
-		} else if strings.HasPrefix(clean, "./") || strings.HasPrefix(clean, "../") {
-			pats = append(pats, clean+"/...")
-		} else {
-			pats = append(pats, "./"+clean+"/...")
-		}
-	}
-	return pats
 }
 
 // removeRequires drops the named modules from require blocks (and matching
