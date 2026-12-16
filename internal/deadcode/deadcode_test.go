@@ -515,6 +515,70 @@ func main() {}
 	}
 }
 
+func TestGormV1HooksAreCalledByName(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module testmod\n\ngo 1.24\n\nrequire github.com/jinzhu/gorm v1.9.16\n\nreplace github.com/jinzhu/gorm => ./gorm\n",
+		// A stand-in for gorm v1, which finds hooks with reflect.Value.MethodByName.
+		"gorm/go.mod": "module github.com/jinzhu/gorm\n\ngo 1.24\n",
+		"gorm/gorm.go": `package gorm
+
+type DB struct{}
+
+type Scope struct{}
+
+func Open(dialect string) (*DB, error) { return &DB{}, nil }
+
+func (db *DB) Create(value interface{}) *DB { return db }
+`,
+		"models/user.go": `package models
+
+import "github.com/jinzhu/gorm"
+
+type User struct{ Name string }
+
+func (u *User) BeforeCreate(scope *gorm.Scope) error { return nil }
+
+func (u *User) AfterFind() {}
+
+func (u *User) BeforeCreated() error { return nil }
+`,
+		"main.go": `package main
+
+import (
+	"github.com/jinzhu/gorm"
+
+	"testmod/models"
+)
+
+func main() {
+	db, _ := gorm.Open("postgres")
+	db.Create(&models.User{Name: "a"})
+}
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	doc, _ := runAnalysis(t, dir)
+	var unused []string
+	for _, f := range doc.Visible() {
+		if f.Kind == "unused-method" {
+			sym, _ := f.Extra["symbol"].(string)
+			unused = append(unused, sym)
+		}
+	}
+	// BeforeCreated is not a hook name, so only it stays unused.
+	if len(unused) != 1 || !strings.Contains(unused[0], "BeforeCreated") {
+		t.Errorf("want only BeforeCreated unused, got %v", unused)
+	}
+}
+
 func TestTagExcludedImportsKeepDependencies(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")
