@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/death1ord/goose/internal/config"
@@ -800,5 +801,230 @@ func BadTypedNilConversion() error {
 				t.Errorf("[%s] missed true positive %s; all=%v", tc.mode, wantTP, got)
 			}
 		}
+	}
+}
+
+func TestParentGoWorkDoesNotLeakSiblingRequires(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	parent := t.TempDir()
+	writeFixtureFiles(t, parent, map[string]string{
+		"go.work":          "go 1.24\n\nuse (\n\t./app\n\t./sibling\n)\n",
+		"app/go.mod":       "module example.com/app\n\ngo 1.24\n",
+		"app/main.go":      "package main\n\nfunc main() {}\n",
+		"sibling/go.mod":   "module example.com/sibling\n\ngo 1.24\n\nrequire example.com/sibdep v1.0.0\n\nreplace example.com/sibdep => ../sibdep\n",
+		"sibling/lib.go":   "package sibling\n\nimport \"example.com/sibdep\"\n\nfunc Use() { sibdep.Ping() }\n",
+		"sibdep/go.mod":    "module example.com/sibdep\n\ngo 1.24\n",
+		"sibdep/sibdep.go": "package sibdep\n\nfunc Ping() {}\n",
+	})
+	t.Setenv("GOWORK", "")
+	appDir := filepath.Join(parent, "app")
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: appDir, Tests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := facts.Build(ld)
+	cfg := config.Defaults()
+	cfg.Root = appDir
+	res := Run(&Analysis{Proj: proj, Graph: graph.Build(proj), Cfg: cfg})
+	for _, f := range res.Findings {
+		if f.Kind == "unused-dependency" {
+			t.Errorf("sibling workspace require leaked into app/go.mod: %+v", f)
+		}
+	}
+}
+
+func TestConsumersHardeningDotImportSymlinkTransitiveAndOptInRules(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	parent := t.TempDir()
+	svcDir := filepath.Join(parent, "svc")
+	extTarget := t.TempDir()
+	writeFixtureFiles(t, parent, map[string]string{
+		"svc/go.mod":  "module example.com/svc\n\ngo 1.24\n",
+		"svc/main.go": "package main\n\nfunc main() {}\n",
+		"svc/models/user.go": `package models
+
+type User struct {
+	Email     string
+	DeadField string
+}
+
+func (u *User) Format() string { return u.Email }
+`,
+		"svc/store/store.go": `package store
+
+import "example.com/svc/models"
+
+type DB struct{}
+
+func Open(unusedForCompat int) *DB { return &DB{} }
+
+func (d *DB) GetUser() *models.User { return &models.User{Email: "a@b.c"} }
+
+func (d *DB) DeadMethod() {}
+
+func DotHelper() string { return "dot" }
+
+func SymlinkHelper() string { return "sym" }
+
+func TrulyDead() {}
+`,
+		// Consumer 1: normal import accessing transitive models.User.Email + Format WITHOUT importing models.
+		"consumer1/go.mod": "module example.com/c1\n\ngo 1.24\n",
+		"consumer1/main.go": `package main
+
+import (
+	"fmt"
+	"example.com/svc/store"
+)
+
+func main() {
+	u := store.Open(1).GetUser()
+	fmt.Println(u.Email, u.Format())
+}
+`,
+		// Consumer 2: dot-import consumer.
+		"consumer2/go.mod": "module example.com/c2\n\ngo 1.24\n",
+		"consumer2/main.go": `package main
+
+import (
+	"fmt"
+	. "example.com/svc/store"
+)
+
+func main() { fmt.Println(DotHelper()) }
+`,
+	})
+	// Consumer 3: symlinked directory outside parent pointing into extTarget.
+	writeFixtureFiles(t, extTarget, map[string]string{
+		"go.mod": "module example.com/c3\n\ngo 1.24\n",
+		"main.go": `package main
+
+import "example.com/svc/store"
+
+func main() { _ = store.SymlinkHelper() }
+`,
+	})
+	if err := os.Symlink(extTarget, filepath.Join(parent, "consumer3-link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: svcDir, Tests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := facts.Build(ld)
+	cfg := config.Defaults()
+	cfg.Root = svcDir
+	cfg.Polyrepo = true
+	cfg.Consumers = []string{"../*"}
+	cfg.Rules["can-be-unexported"] = "warn"
+	cfg.Rules["unused-parameters"] = "warn"
+
+	a := &Analysis{Proj: proj, Graph: graph.Build(proj), Cfg: cfg}
+	res := Run(a)
+	got := map[string]bool{}
+	for _, f := range res.Findings {
+		if f.Hidden {
+			continue
+		}
+		sym, _ := f.Extra["symbol"].(string)
+		if f.Kind == "unused-field" {
+			sym = f.Extra["struct"].(string) + "." + f.Extra["field"].(string)
+		} else if f.Kind == "unused-method" {
+			sym = f.Extra["receiver"].(string) + "." + f.Extra["method"].(string)
+		}
+		got[f.Kind+":"+sym] = true
+	}
+
+	// Must be kept alive (no false positives):
+	for _, noFP := range []string{
+		"unused-export:Open",
+		"unused-export:DotHelper",
+		"unused-export:SymlinkHelper",
+		"unused-method:DB.GetUser",
+		"unused-field:User.Email",
+		"unused-method:User.Format",
+		"can-be-unexported:Open",
+		"unused-parameter:unusedForCompat",
+	} {
+		if got[noFP] {
+			t.Errorf("unexpected false positive %s; all=%v", noFP, got)
+		}
+	}
+	// Must remain dead (no over-crediting):
+	for _, wantTP := range []string{
+		"unused-export:TrulyDead",
+		"unused-method:DB.DeadMethod",
+		"unused-field:User.DeadField",
+	} {
+		if !got[wantTP] {
+			t.Errorf("expected true positive %s; all=%v", wantTP, got)
+		}
+	}
+	// Trace must report consumer liveness.
+	tr := Trace(a, "store/store.go:Open")
+	if !strings.Contains(tr, "consumer module") {
+		t.Errorf("Trace should mention consumer module for store.Open, got:\n%s", tr)
+	}
+	// Non-existent consumers glob must emit a consumers diagnostic.
+	cfgMissing := config.Defaults()
+	cfgMissing.Root = svcDir
+	cfgMissing.Consumers = []string{"../definitely-missing-*"}
+	resMissing := Run(&Analysis{Proj: proj, Graph: graph.Build(proj), Cfg: cfgMissing})
+	sawDiag := false
+	for _, d := range resMissing.Diags {
+		if d.Kind == "consumers" {
+			sawDiag = true
+		}
+	}
+	if !sawDiag {
+		t.Errorf("expected consumers diagnostic when glob matches 0 directories, got %+v", resMissing.Diags)
+	}
+}
+
+func TestGormV1TransitiveWrapperHooks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	writeFixtureFiles(t, dir, map[string]string{
+		"go.mod":      "module testmod\n\ngo 1.24\n\nrequire (\n\texample.com/dbwrap v1.0.0\n\tgithub.com/jinzhu/gorm v1.9.16 // indirect\n)\n\nreplace (\n\texample.com/dbwrap => ./dbwrap\n\tgithub.com/jinzhu/gorm => ./gorm\n)\n",
+		"gorm/go.mod": "module github.com/jinzhu/gorm\n\ngo 1.24\n",
+		"gorm/gorm.go": `package gorm
+type DB struct{}
+func (db *DB) Create(v any) *DB { return db }
+`,
+		"dbwrap/go.mod": "module example.com/dbwrap\n\ngo 1.24\n\nrequire github.com/jinzhu/gorm v1.9.16\n\nreplace github.com/jinzhu/gorm => ../gorm\n",
+		"dbwrap/wrap.go": `package dbwrap
+import "github.com/jinzhu/gorm"
+func Save(v any) { (&gorm.DB{}).Create(v) }
+`,
+		"models/item.go": `package models
+type Item struct{ ID int }
+func (i *Item) BeforeCreate() error { return nil }
+func (i *Item) UnusedHook() error { return nil }
+`,
+		"main.go": `package main
+import (
+	"example.com/dbwrap"
+	"testmod/models"
+)
+func main() { dbwrap.Save(&models.Item{ID: 1}) }
+`,
+	})
+	doc, _ := runAnalysis(t, dir)
+	var unused []string
+	for _, f := range doc.Visible() {
+		if f.Kind == "unused-method" {
+			sym, _ := f.Extra["symbol"].(string)
+			unused = append(unused, sym)
+		}
+	}
+	if len(unused) != 1 || !strings.Contains(unused[0], "UnusedHook") {
+		t.Errorf("want only UnusedHook unused via transitive gorm v1 wrapper, got %v", unused)
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/death1ord/goose/internal/config"
 	"github.com/death1ord/goose/internal/facts"
+	"github.com/death1ord/goose/internal/graph"
 )
 
 // entryPackagesForHealth returns packages whose exported API is considered
@@ -55,9 +56,12 @@ func entryPackagesForHealth(in Input) map[string]bool {
 	return entries
 }
 
-func isHealthPublicExport(in Input, entries map[string]bool, ff *facts.FileFacts, e *facts.Entity) bool {
+func isHealthPublicExport(in Input, entries map[string]bool, cons graph.ConsumerUses, ff *facts.FileFacts, e *facts.Entity) bool {
 	if e == nil || !e.Exported || ff == nil {
 		return false
+	}
+	if cons.Entities[e.Key] {
+		return true
 	}
 	if in.Cfg != nil && !in.Cfg.IncludeEntryExports && entries[e.PkgPath] && ff.PkgName != "main" {
 		return true
@@ -117,7 +121,7 @@ func (r *Result) computeFileScores(in Input) {
 			if e.Exported && !e.Local && !e.InterfaceMethod &&
 				(e.Kind == facts.KindFunc || e.Kind == facts.KindType) {
 				exportN[ff.Rel]++
-				if len(in.Facts.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, ff, e) {
+				if len(in.Facts.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, r.consumers, ff, e) {
 					deadN[ff.Rel]++
 				}
 			}
@@ -278,12 +282,23 @@ func isWord(c rune) bool {
 func (r *Result) computeVitals(in Input, out *Result) {
 	proj := in.Facts
 	entries := entryPackagesForHealth(in)
+	cons := r.consumers
+	consumedReached := map[string]bool{}
+	if len(cons.Packages) > 0 {
+		if in.Graph != nil {
+			consumedReached = in.Graph.ReachablePackages(in.Cfg, !in.Opts.Production, cons.Packages...)
+		} else {
+			for _, p := range cons.Packages {
+				consumedReached[p] = true
+			}
+		}
+	}
 	var files, deadFiles, exported, deadEx, funcs, ccSum, crit int
 	criticalCC := 2 * in.Cfg.MaxCyclomatic()
 	for _, ff := range sortedFiles(in) {
 		files++
 		if len(ff.Entities) > 0 {
-			alive := ff.PkgName == "main" || entries[ff.PkgPath] || (proj.EntryPkgs != nil && proj.EntryPkgs[ff.PkgPath])
+			alive := ff.PkgName == "main" || entries[ff.PkgPath] || consumedReached[ff.PkgPath] || (proj.EntryPkgs != nil && proj.EntryPkgs[ff.PkgPath])
 			if !alive {
 				for _, key := range ff.Entities {
 					e := proj.Entities[key]
@@ -291,7 +306,7 @@ func (r *Result) computeVitals(in Input, out *Result) {
 						alive = true
 						break
 					}
-					if len(proj.LiveUses(key)) > 0 {
+					if len(proj.LiveUses(key)) > 0 || cons.Entities[key] {
 						alive = true
 						break
 					}
@@ -308,7 +323,7 @@ func (r *Result) computeVitals(in Input, out *Result) {
 			}
 			if e.Exported && !e.Local && !e.InterfaceMethod {
 				exported++
-				if len(proj.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, ff, e) {
+				if len(proj.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, cons, ff, e) {
 					deadEx++
 				}
 			}
@@ -509,7 +524,7 @@ func (r *Result) computeTargets(in Input) {
 				continue
 			}
 			exportBy[ff.Rel]++
-			if len(in.Facts.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, ff, e) {
+			if len(in.Facts.LiveUses(key)) == 0 && !isHealthPublicExport(in, entries, r.consumers, ff, e) {
 				deadBy[ff.Rel] = append(deadBy[ff.Rel], funcQual(e))
 			}
 		}

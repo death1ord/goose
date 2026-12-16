@@ -114,3 +114,61 @@ func TestClient(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthRespectsConsumers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	parent := t.TempDir()
+	svcDir := filepath.Join(parent, "svc")
+	files := map[string]string{
+		"svc/go.mod":  "module example.com/svc\n\ngo 1.24\n",
+		"svc/main.go": "package main\n\nfunc main() {}\n",
+		"svc/store/store.go": `package store
+
+func Open() int { return 1 }
+
+func Legacy() int { return 2 }
+`,
+		"other/go.mod":  "module example.com/other\n\ngo 1.24\n",
+		"other/main.go": "package main\n\nimport \"example.com/svc/store\"\n\nfunc main() { _ = store.Open() }\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(parent, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Defaults()
+	cfg.Root = svcDir
+	cfg.Polyrepo = true
+	cfg.Consumers = []string{"../*"}
+	ld, err := loader.Load(context.Background(), loader.Options{Dir: svcDir, Tests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := facts.Build(ld)
+	g := graph.Build(proj)
+	res := Run(Input{
+		Facts:      proj,
+		Graph:      g,
+		Cfg:        cfg,
+		ModulePath: proj.Module.Path,
+		Opts: Options{
+			Complexity: true,
+			FileScores: true,
+			Targets:    true,
+			Score:      true,
+		},
+	})
+	if res.Vital.DeadFilePercent != 0 {
+		t.Errorf("consumer-imported store/store.go must not be dead file; DeadFilePercent=%v", res.Vital.DeadFilePercent)
+	}
+	// Only Legacy (1 of 2 exports) should be dead, not Open (which would be 100%).
+	if res.Vital.DeadExportPercent != 50 {
+		t.Errorf("expected DeadExportPercent=50 (Legacy dead, Open alive via consumer), got %v", res.Vital.DeadExportPercent)
+	}
+}

@@ -369,6 +369,20 @@ var gormV1Hooks = map[string]bool{
 	"AfterFind": true,
 }
 
+func hasTransitiveModule(mod ModuleInfo, target string) bool {
+	for _, tm := range mod.TransitiveModules {
+		if tm == target {
+			return true
+		}
+	}
+	for _, sub := range mod.WorkspaceModules {
+		if hasTransitiveModule(sub, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // isGormV1Hook reports whether name and sig match a hook gorm v1 calls: one of
 // gormV1Hooks with no parameter or a *gorm.Scope or *gorm.DB, returning
 // nothing or an error.
@@ -381,7 +395,7 @@ func isGormV1Hook(name string, sig *types.Signature) bool {
 	if params.Len() == 0 {
 		return true
 	}
-	ptr, ok := params.At(0).Type().(*types.Pointer)
+	ptr, ok := types.Unalias(params.At(0).Type()).(*types.Pointer)
 	if !ok {
 		return false
 	}

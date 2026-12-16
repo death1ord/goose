@@ -1017,11 +1017,13 @@ func (b *builder) creditLoadedInterfaces() {
 	byFirst, extMethodSigs := b.interfacesByFirstMethod()
 	errIface := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 	byFirst["Error"] = append(byFirst["Error"], errIface)
-	gormV1 := false
-	for _, pkg := range b.ld.Pkgs {
-		if b.ld.IsProjectPkg(pkg) && pkg.Imports[gormV1Path] != nil {
-			gormV1 = true
-			break
+	gormV1 := hasTransitiveModule(b.proj.Module, gormV1Path)
+	if !gormV1 {
+		for _, pkg := range b.ld.Pkgs {
+			if b.ld.IsProjectPkg(pkg) && pkg.Imports[gormV1Path] != nil {
+				gormV1 = true
+				break
+			}
 		}
 	}
 	checkedLen := map[Key]int{}

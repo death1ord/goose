@@ -30,6 +30,7 @@ var kindToRule = map[string]string{
 	"unused-dependency":          "unused-dependencies",
 	"unused-test-dependency":     "unused-test-dependencies",
 	"unlisted-dependency":        "unlisted-dependencies",
+	"indirect-dependency":        "indirect-dependencies",
 	"unresolved-import":          "unresolved-imports",
 	"duplicate-export":           "duplicate-exports",
 	"circular-dependency":        "circular-dependencies",

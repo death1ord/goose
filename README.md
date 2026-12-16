@@ -93,14 +93,14 @@ Add to your agent's MCP config (Antigravity, Claude Code, Cursor, etc.):
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `goose_check_all` | Run all 4 engines in one shared pass | `root`, `production`, `polyrepo`, `tags`, `pprof`, `changed_since`, `path`, `no_cache` |
-| `goose_dead_code` | Dead code, Go hazards, and 18 perf rules | `root`, `production`, `polyrepo`, `tags`, `pprof`, `include_entry_exports`, `changed_since` |
+| `goose_check_all` | Run all 4 engines in one shared pass | `root`, `production`, `polyrepo`, `consumers`, `tags`, `pprof`, `changed_since`, `path`, `no_cache` |
+| `goose_dead_code` | Dead code, Go hazards, and 18 perf rules | `root`, `production`, `polyrepo`, `consumers`, `tags`, `pprof`, `include_entry_exports`, `changed_since` |
 | `goose_architecture` | Import cycles, zone boundaries, policy packs | `root`, `tags`, `cycles_only`, `boundaries_only`, `policy_only` |
-| `goose_health` | Complexity, CRAP, hotspots, coverage gaps, score | `root`, `production`, `polyrepo`, `tags`, `coverage_profile`, `coverage_gaps`, `pprof`, `top` |
+| `goose_health` | Complexity, CRAP, hotspots, coverage gaps, score | `root`, `production`, `polyrepo`, `consumers`, `tags`, `coverage_profile`, `coverage_gaps`, `pprof`, `top` |
 | `goose_dupes` | Token-level clone groups & clone families | `root`, `tags`, `mode`, `min_tokens`, `min_lines` |
-| `goose_audit` | Changed-file PR quality gate (`pass`/`warn`/`fail`) | `root`, `polyrepo`, `tags`, `base`, `brief` |
-| `goose_fix` | Preview (`dry_run: true`) or apply safe removals | `root`, `polyrepo`, `tags`, `dry_run`, `force`, `fix_exports` |
-| `goose_trace` | Explain why `path/file.go:Symbol` is live or dead | `target` (required), `root`, `polyrepo`, `tags` |
+| `goose_audit` | Changed-file PR quality gate (`pass`/`warn`/`fail`) | `root`, `polyrepo`, `consumers`, `tags`, `base`, `brief` |
+| `goose_fix` | Preview (`dry_run: true`) or apply safe removals | `root`, `polyrepo`, `consumers`, `tags`, `dry_run`, `force`, `fix_exports` |
+| `goose_trace` | Explain why `path/file.go:Symbol` is live or dead | `target` (required), `root`, `polyrepo`, `consumers`, `tags` |
 | `goose_explain` | Rule explanation and remediation instructions | `topic` (omit to list all rules) |
 
 ### Recommended Agent Loop & Machine Contract
@@ -350,7 +350,7 @@ Run `goose explain <rule>` for detailed examples and remediation steps for any r
 
 | Group | Flags |
 | :--- | :--- |
-| **Scope &amp; Loading** | `-r, --root`, `-c, --config`, `--tags`, `--production`, `--polyrepo`, `--include-entry-exports`, `--fix-exports` (`fix`), `--max-file-size`, `--threads`, `--no-cache` |
+| **Scope &amp; Loading** | `-r, --root`, `-c, --config`, `--tags`, `--production`, `--polyrepo`, `--consumers`, `--include-entry-exports`, `--fix-exports` (`fix`), `--max-file-size`, `--threads`, `--no-cache` |
 | **Diff &amp; Grouping** | `--changed-since` (`--base`), `--diff-file`, `--diff-stdin`, `--group-by <owner\|directory\|package\|section>`, `--group <glob>` |
 | **Output &amp; Gating** | `-f, --format`, `--pretty`, `--quiet`, `--lean`, `--full-tables`, `--output-file`, `--sarif-file`, `--ci`, `--fail-on-issues`, `--min-severity`, `--min-score`, `--only`, `--skip` |
 | **Baselines** | `--baseline`, `--save-baseline`, `--fail-on-stale-baseline`, `--fail-on-baseline-growth`, `--baseline-base`, `--dead-code-baseline`, `--health-baseline`, `--dupes-baseline` |

@@ -28,12 +28,12 @@ Configure the MCP server in your agent settings:
 }
 ```
 Available MCP tools:
-- `goose_check_all` — Run all 4 engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. Accepts optional `polyrepo` (hybrid library+cmd roots) and `pprof` (comma-separated CPU/heap `.pb.gz` profiles) to weight findings by runtime hotness.
-- `goose_dead_code` — Run dead-code, Go correctness, and algorithmic/data-structure optimization checks (accepts `polyrepo` and `pprof`).
-- `goose_health` — Compute complexity, CRAP scores, hotspots, coverage gaps, and 0–100 score (accepts `polyrepo` and `pprof`).
-- `goose_architecture`, `goose_dupes`, `goose_audit` — Run individual engines (`goose_audit` accepts `polyrepo`).
-- `goose_trace` — Trace symbol liveness (`path/to/file.go:Symbol`) before deleting (accepts `polyrepo`).
-- `goose_fix` — Preview (`dry_run: true`) or apply (`dry_run: false`) safe auto-removals with `go build` + test-compile rollback verification (requires clean git tree unless `force: true`; non-`internal` exports are protected unless `fix_exports: true`).
+- `goose_check_all` — Run all 4 engines (`dead-code`, `architecture`, `health`, `dupes`) in a single shared pass. Accepts optional `polyrepo` (hybrid library+cmd roots), `consumers` (comma-separated dirs/globs of external consumer checkouts, e.g. `'../*'`), and `pprof` (comma-separated CPU/heap `.pb.gz` profiles) to weight findings by runtime hotness.
+- `goose_dead_code` — Run dead-code, Go correctness, and algorithmic/data-structure optimization checks (accepts `polyrepo`, `consumers`, and `pprof`).
+- `goose_health` — Compute complexity, CRAP scores, hotspots, coverage gaps, and 0–100 score (accepts `polyrepo`, `consumers`, and `pprof`).
+- `goose_architecture`, `goose_dupes`, `goose_audit` — Run individual engines (`goose_audit` accepts `polyrepo` and `consumers`).
+- `goose_trace` — Trace symbol liveness (`path/to/file.go:Symbol`) before deleting (accepts `polyrepo` and `consumers`).
+- `goose_fix` — Preview (`dry_run: true`) or apply (`dry_run: false`) safe auto-removals with `go build` + test-compile + nested-module rollback verification (requires clean git tree unless `force: true`; non-`internal` exports are protected unless `fix_exports: true`).
 - `goose_explain` — Get detailed rule explanations and remediation steps.
 
 ### Via CLI
@@ -43,6 +43,9 @@ goose --format json
 
 # Hybrid polyrepo mode (repos exporting public packages alongside cmd/ binaries)
 goose --polyrepo --format json
+
+# Exact polyrepo public API derived from local consumer checkouts (replaces --polyrepo blanket)
+goose --polyrepo --consumers '../*' --format json
 
 # Weight findings with CPU / heap pprof profiles (escalates >=1% cumulative hot-path warns to error)
 goose --pprof cpu.prof --mem-profile mem.prof --format json
@@ -98,6 +101,7 @@ These findings require targeted code edits (opt-in rules can be enabled in `.goo
 | `unclosed-body` | `warn` | `*http.Response.Body` or `*sql.Rows` is never closed. | After checking `if err != nil`, add `defer resp.Body.Close()` (or `defer rows.Close()`). |
 | `defer-in-loop` | `warn` | `defer` inside a `for`/`range` loop retains resources until function exit. | Extract the loop body into a helper function (or closure) so `defer` runs per iteration, or close explicitly. |
 | `copylocks` | `warn` | Passing or receiving `sync.Mutex`, `sync.WaitGroup`, `sync.Once`, `sync.Map`, or `sync.Cond` by value. | Use a pointer receiver `(s *Struct)` or pass a pointer parameter (`*sync.Mutex`). |
+| `indirect-dependencies` | `warn` | A module imported directly by the project is listed in `go.mod` only with `// indirect`. | Run `go mod tidy` to promote the require to direct. |
 | `can-be-unexported` | `off` | Exported symbol is only used inside its own declaring package. | Rename `Foo` -> `foo` across its declaring package to shrink public API surface. |
 | `unused-parameters` / `unused-receivers` | `off` | Function parameter or named method receiver is never read in the body. | Rename unused parameter/receiver to `_` or drop unused internal parameter. |
 | `unused-interface-methods` | `off` | A method declared on a live interface has 0 call sites across the project. | Remove the method from the interface definition and any now-dead implementations. |

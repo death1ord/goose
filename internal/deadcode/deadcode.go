@@ -87,7 +87,14 @@ func Run(a *Analysis) *Result {
 			s.Used = false
 		}
 	}
-	consumed, consumedPkgs := a.consumerUses()
+	cons := a.consumerUses()
+	consumed, consumedPkgs := cons.Entities, cons.Packages
+	if len(a.Cfg.Consumers) > 0 && cons.MatchedDirs == 0 {
+		r.Diags = append(r.Diags, report.Diag{
+			Kind:    "consumers",
+			Message: "consumers patterns matched no directories; check the paths in consumers/--consumers.",
+		})
+	}
 	reached := a.Graph.ReachablePackages(a.Cfg, !a.Opts.Production, consumedPkgs...)
 	entries := map[string]bool{}
 	for _, p := range a.Graph.EntryPackages(a.Cfg) {
@@ -252,10 +259,10 @@ func Run(a *Analysis) *Result {
 	r.runDuplicateExports(a)
 	r.runDeprecatedExports(a)
 	r.runPrivateTypeLeaks(a)
-	r.runWriteOnly(a, live, entries, publicTypes)
-	r.runCanBeUnexported(a, live, entries)
-	r.runUnusedInterfaceMethods(a, live, entries, publicTypes)
-	r.runUnusedParamsAndReceivers(a, live, entries, publicTypes)
+	r.runWriteOnly(a, live, entries, publicTypes, consumed)
+	r.runCanBeUnexported(a, live, entries, consumed)
+	r.runUnusedInterfaceMethods(a, live, entries, publicTypes, consumed)
+	r.runUnusedParamsAndReceivers(a, live, entries, publicTypes, consumed)
 	r.runStructPadding(a, live)
 	r.runGoIssues(a, entries)
 	r.runFeatureFlags(a)
@@ -687,6 +694,12 @@ func (r *Result) runDependencies(a *Analysis) {
 		for _, tm := range mod.TransitiveModules {
 			transitive[tm] = true
 		}
+		// Under a parent go.work, LoadPatterns only loads modules inside
+		// rootDir; skip sibling workspace modules outside rootDir so their
+		// unimported requires are not reported against this module's go.mod.
+		if a.Proj.Module.Path != "" && !dirWithinRoot(rootDir, mod.Dir) {
+			continue
+		}
 		goModRel := relGoModPath(rootDir, mod.Dir)
 		replaced := map[string]bool{}
 		for _, p := range mod.Replaces {
@@ -801,17 +814,60 @@ func testOnlyImport(a *Analysis, req string) bool {
 	return false
 }
 
+func (a *Analysis) activeModuleRoots() []string {
+	rootDir := a.Cfg.Root
+	if rootDir == "" {
+		rootDir = a.Proj.Module.Dir
+	}
+	var roots []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		roots = append(roots, d)
+	}
+	add(a.Proj.Module.Dir)
+	for _, ws := range a.Proj.Module.Workspaces {
+		if a.Proj.Module.Path != "" && !dirWithinRoot(rootDir, ws) {
+			continue
+		}
+		add(ws)
+	}
+	return roots
+}
+
+func dirWithinRoot(rootDir, dir string) bool {
+	if rootDir == "" || dir == "" {
+		return true
+	}
+	absRoot, err1 := filepath.Abs(rootDir)
+	absDir, err2 := filepath.Abs(dir)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	if r, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = r
+	}
+	if r, err := filepath.EvalSymlinks(absDir); err == nil {
+		absDir = r
+	}
+	rel, err := filepath.Rel(absRoot, absDir)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func (a *Analysis) loadDiskTestImports() map[string]bool {
 	if a.diskTestImportsOnce {
 		return a.diskTestImports
 	}
 	a.diskTestImportsOnce = true
 	a.diskTestImports = map[string]bool{}
-	roots := []string{}
-	if a.Proj.Module.Dir != "" {
-		roots = append(roots, a.Proj.Module.Dir)
-	}
-	roots = append(roots, a.Proj.Module.Workspaces...)
+	roots := a.activeModuleRoots()
 	fset := token.NewFileSet()
 	for _, root := range roots {
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -854,7 +910,7 @@ func (a *Analysis) loadTidyImports() map[string]bool {
 	}
 	a.tidyImports = map[string]bool{}
 	fset := token.NewFileSet()
-	for _, root := range append([]string{a.Proj.Module.Dir}, a.Proj.Module.Workspaces...) {
+	for _, root := range a.activeModuleRoots() {
 		if root == "" {
 			continue
 		}
@@ -1324,7 +1380,7 @@ func isBuiltinType(s string) bool {
 
 // runWriteOnly reports struct fields and package-level variables that are
 // written (assigned or initialized in a composite literal) but never read.
-func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes map[facts.Key]bool) {
+func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes, consumed map[facts.Key]bool) {
 	wantFields := a.Cfg.RuleEnabled("write-only-fields")
 	wantVars := a.Cfg.RuleEnabled("write-only-variables")
 	if !wantFields && !wantVars {
@@ -1355,7 +1411,7 @@ func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool, entries map[
 			// API structs) are read by external polyrepo callers.
 			if e.Exported && !a.Opts.IncludeEntryExports {
 				ownerKey := facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)
-				if (inPublic && ast.IsExported(e.Recv)) || publicTypes[ownerKey] {
+				if (inPublic && ast.IsExported(e.Recv)) || publicTypes[ownerKey] || consumed[e.Key] {
 					continue
 				}
 			}
@@ -1394,7 +1450,7 @@ func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool, entries map[
 			if sev == config.Off {
 				continue
 			}
-			if e.Exported && inPublic && !a.Opts.IncludeEntryExports {
+			if e.Exported && (inPublic || consumed[e.Key]) && !a.Opts.IncludeEntryExports {
 				continue
 			}
 			uses := a.validUses(e)
@@ -1425,7 +1481,7 @@ func (r *Result) runWriteOnly(a *Analysis, live map[facts.Key]bool, entries map[
 
 // runCanBeUnexported reports exported package-level declarations that are only
 // referenced within their own declaring package.
-func (r *Result) runCanBeUnexported(a *Analysis, live map[facts.Key]bool, entries map[string]bool) {
+func (r *Result) runCanBeUnexported(a *Analysis, live map[facts.Key]bool, entries map[string]bool, consumed map[facts.Key]bool) {
 	const rule = "can-be-unexported"
 	if !a.Cfg.RuleEnabled(rule) {
 		return
@@ -1452,7 +1508,7 @@ func (r *Result) runCanBeUnexported(a *Analysis, live map[facts.Key]bool, entrie
 		default:
 			continue
 		}
-		if entries[e.PkgPath] && !a.Opts.IncludeEntryExports {
+		if (entries[e.PkgPath] && !a.Opts.IncludeEntryExports) || consumed[e.Key] {
 			continue
 		}
 		ff := a.Proj.Files[e.File]
@@ -1537,7 +1593,7 @@ func (a *Analysis) isPublicPackage(pkgPath, rel string) bool {
 
 // runUnusedInterfaceMethods reports explicit methods on live interfaces that
 // have zero call sites across the project.
-func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes map[facts.Key]bool) {
+func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes, consumed map[facts.Key]bool) {
 	const rule = "unused-interface-methods"
 	if !a.Cfg.RuleEnabled(rule) {
 		return
@@ -1549,7 +1605,7 @@ func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool,
 		if e.TestFile && a.Opts.Production {
 			continue
 		}
-		if e.Exported && e.PkgName != "main" && (entries[e.PkgPath] || publicTypes[e.Key]) && !a.Opts.IncludeEntryExports {
+		if e.Exported && e.PkgName != "main" && (entries[e.PkgPath] || publicTypes[e.Key] || consumed[e.Key]) && !a.Opts.IncludeEntryExports {
 			continue
 		}
 		ff := a.Proj.Files[e.File]
@@ -1606,7 +1662,7 @@ func (r *Result) runUnusedInterfaceMethods(a *Analysis, live map[facts.Key]bool,
 
 // runUnusedParamsAndReceivers reports unused function/method parameters and
 // unused method receivers on live functions and methods.
-func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes map[facts.Key]bool) {
+func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]bool, entries map[string]bool, publicTypes, consumed map[facts.Key]bool) {
 	wantParams := a.Cfg.RuleEnabled("unused-parameters")
 	wantRecv := a.Cfg.RuleEnabled("unused-receivers")
 	if !wantParams && !wantRecv {
@@ -1635,7 +1691,7 @@ func (r *Result) runUnusedParamsAndReceivers(a *Analysis, live map[facts.Key]boo
 		// Exported functions/methods in public/entry packages (or on transitively
 		// exposed public API types) have externally-bound signatures.
 		isPublicSignature := e.Exported && ff.PkgName != "main" && !a.Opts.IncludeEntryExports &&
-			(entries[e.PkgPath] || a.isPublicPackage(e.PkgPath, ff.Rel) ||
+			(entries[e.PkgPath] || a.isPublicPackage(e.PkgPath, ff.Rel) || consumed[e.Key] ||
 				(e.Recv != "" && publicTypes[facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)]))
 		if wantParams && !hasContractUse && !isPublicSignature && len(e.Func.UnusedParams) > 0 {
 			sev := a.Cfg.RuleSeverity("unused-parameters", ff.Rel)
@@ -2240,6 +2296,7 @@ func Trace(a *Analysis, target string) string {
 	if !ok {
 		return "usage: goose dead-code --trace <file.go:Symbol>"
 	}
+	cons := a.consumerUses()
 	var b strings.Builder
 	matched := false
 	for _, e := range sortedEntities(a.Proj) {
@@ -2253,7 +2310,7 @@ func Trace(a *Analysis, target string) string {
 		matched = true
 		fmt.Fprintf(&b, "%s %s (%s:%d)\n", e.Kind, qualified(e), a.relOf(e.File), e.Line)
 		uses := a.Proj.Uses[e.Key]
-		if len(uses) == 0 {
+		if len(uses) == 0 && !cons.Entities[e.Key] {
 			b.WriteString("  no recorded use — the symbol is dead\n")
 			continue
 		}
@@ -2271,6 +2328,9 @@ func Trace(a *Analysis, target string) string {
 				b.WriteString(" — inside the declaration itself, does not count")
 			}
 			b.WriteString(")\n")
+		}
+		if cons.Entities[e.Key] {
+			b.WriteString("  kept alive by consumer module (--consumers)\n")
 		}
 		if iface := interfaceCreditOf(a, e); iface != "" {
 			fmt.Fprintf(&b, "  kept alive as an implementation of %s\n", iface)

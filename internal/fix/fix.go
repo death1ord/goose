@@ -61,15 +61,30 @@ func Build(root string, findings []*report.Finding) *Plan {
 	p := &Plan{Root: root}
 	seen := map[string]bool{}
 	// A removed type takes its methods along, also the ones the report hides
-	// under it, or the build breaks.
+	// under it, or the build breaks. Include each file's declared package name
+	// when readable so package foo and package foo_test in the same directory do
+	// not collide while internal test methods on foo's types still match.
+	pkgClause := map[string]string{}
+	typeOwnerKey := func(filePath, name string) string {
+		dir := path.Dir(filePath)
+		pkg, ok := pkgClause[filePath]
+		if !ok {
+			abs := filepath.Join(root, filepath.FromSlash(filePath))
+			if parsed, err := parser.ParseFile(token.NewFileSet(), abs, nil, parser.PackageClauseOnly); err == nil && parsed != nil && parsed.Name != nil {
+				pkg = parsed.Name.Name
+			}
+			pkgClause[filePath] = pkg
+		}
+		return dir + "|" + pkg + "|" + name
+	}
 	removedTypes := map[string]bool{}
 	for _, f := range findings {
 		if f.Kind == "unused-type" && !f.Hidden && autoFixable(f) {
-			removedTypes[path.Dir(f.Path)+"."+fmt.Sprint(f.Extra["symbol"])] = true
+			removedTypes[typeOwnerKey(f.Path, fmt.Sprint(f.Extra["symbol"]))] = true
 		}
 	}
 	for _, f := range findings {
-		withType := f.Kind == "unused-method" && removedTypes[path.Dir(f.Path)+"."+fmt.Sprint(f.Extra["receiver"])]
+		withType := f.Kind == "unused-method" && removedTypes[typeOwnerKey(f.Path, fmt.Sprint(f.Extra["receiver"]))]
 		if f.Hidden && !withType {
 			continue
 		}

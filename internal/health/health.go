@@ -212,6 +212,8 @@ type Result struct {
 	ChurnMinCommits int
 	ChurnShallow    bool
 	ChurnAvailable  bool
+
+	consumers graph.ConsumerUses
 }
 
 // Finding is one complexity finding; Exceeded names the breached ceilings.
@@ -328,6 +330,7 @@ func Run(in Input) *Result {
 	r.ChurnShallow = in.Churn.Shallow
 	r.ChurnSince = in.Churn.Since
 	r.ChurnMinCommits = in.Churn.MinCommits
+	r.consumers = graph.ScanConsumers(in.Facts, in.Cfg, in.Opts.Production)
 	r.collectCounts(in)
 	r.computeFindings(in)
 	r.computeFileScores(in)

@@ -65,7 +65,7 @@ func identityField(f *Finding) string {
 	for _, key := range []string{"symbol", "export_name", "type_name", "member", "field", "method", "package_name", "specifier", "name"} {
 		if v, ok := f.Extra[key]; ok && fmt.Sprint(v) != "" {
 			s := fmt.Sprint(v)
-			if loc, ok := f.Extra["location"]; ok && key == "package_name" {
+			if loc, ok := f.Extra["location"]; ok && fmt.Sprint(loc) != "" && key == "package_name" {
 				s += " (" + fmt.Sprint(loc) + ")"
 			}
 			return s

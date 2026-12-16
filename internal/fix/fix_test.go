@@ -461,3 +461,37 @@ func TestBuildModuleCompilesNestedModules(t *testing.T) {
 		t.Fatalf("verification should build jobs/reminder and fail on SendReminder, got %v", err)
 	}
 }
+
+func TestBuildTypeOwnerSeparatesExternalTestPackage(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"pkg/a.go":             "package pkg\n\ntype Helper struct{}\n",
+		"pkg/internal_test.go": "package pkg\n\nfunc (h Helper) InternalM() {}\n",
+		"pkg/ext_test.go":      "package pkg_test\n\ntype Helper struct{}\n\nfunc (h Helper) ExtM() {}\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixable := []report.Action{{Type: "remove-dead-code", AutoFixable: true}}
+	findings := []*report.Finding{
+		{Kind: "unused-type", Path: "pkg/a.go", Line: 3, Actions: fixable,
+			Extra: map[string]any{"symbol": "Helper"}},
+		{Kind: "unused-method", Path: "pkg/internal_test.go", Line: 3, Hidden: true,
+			Extra: map[string]any{"symbol": "InternalM", "method": "InternalM", "receiver": "Helper"}},
+		{Kind: "unused-method", Path: "pkg/ext_test.go", Line: 5, Hidden: true,
+			Extra: map[string]any{"symbol": "ExtM", "method": "ExtM", "receiver": "Helper"}},
+	}
+	var got []string
+	for _, tg := range Build(dir, findings).Targets {
+		got = append(got, tg.Kind+":"+tg.Symbol)
+	}
+	if len(got) != 2 || got[0] != "unused-type:Helper" || got[1] != "unused-method:InternalM" {
+		t.Errorf("want Helper + InternalM only (not pkg_test's ExtM), got %v", got)
+	}
+}
