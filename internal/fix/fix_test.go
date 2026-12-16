@@ -60,6 +60,29 @@ func TestBuildClassifiesTargets(t *testing.T) {
 	}
 }
 
+func TestBuildRemovesHiddenMethodsWithTheirType(t *testing.T) {
+	fixable := []report.Action{{Type: "remove-dead-code", AutoFixable: true}}
+	findings := []*report.Finding{
+		{Kind: "unused-type", Path: "api/api.go", Line: 10, Actions: fixable,
+			Extra: map[string]any{"symbol": "LegacyRequest"}},
+		// The report hides these under the unused type.
+		{Kind: "unused-field", Path: "api/api.go", Line: 12, Hidden: true, Actions: fixable,
+			Extra: map[string]any{"symbol": "Note", "field": "Note", "struct": "LegacyRequest"}},
+		{Kind: "unused-method", Path: "api/valid.go", Line: 3, Hidden: true,
+			Extra: map[string]any{"symbol": "Valid", "method": "Valid", "receiver": "LegacyRequest"}},
+		// Hidden for another reason, and not a method of a removed type.
+		{Kind: "unused-method", Path: "api/conn.go", Line: 3, Hidden: true, Actions: fixable,
+			Extra: map[string]any{"symbol": "Close", "method": "Close", "receiver": "Conn"}},
+	}
+	var got []string
+	for _, tg := range Build("/repo", findings).Targets {
+		got = append(got, tg.Kind+":"+tg.Symbol)
+	}
+	if len(got) != 2 || got[0] != "unused-type:LegacyRequest" || got[1] != "unused-method:Valid" {
+		t.Errorf("want the type and its method Valid removed together, got %v", got)
+	}
+}
+
 func TestDropLinesAndCollapse(t *testing.T) {
 	src := "package a\n\nfunc Keep() {}\n\nfunc Drop() {}\n\nfunc Keep2() {}\n"
 	out := string(dropLines([]byte(src), map[int]bool{5: true}))

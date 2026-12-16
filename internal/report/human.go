@@ -388,7 +388,7 @@ func (d *Doc) Markdown(withDetails bool, marker string) string {
 		}
 	}
 	if d.CascadeHidden > 0 {
-		fmt.Fprintf(&b, "\n_%d findings in unused files are hidden; use `--show-cascade` to list them._\n", d.CascadeHidden)
+		fmt.Fprintf(&b, "\n_%d findings inside unused files and types are hidden; use `--show-cascade` to list them._\n", d.CascadeHidden)
 	}
 	if marker != "" {
 		fmt.Fprintf(&b, "\n<!-- goose: %s -->\n", marker)

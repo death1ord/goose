@@ -167,8 +167,8 @@ func TestEndToEndDeadCodeFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	kept, st := ApplyBaseline(doc.Findings, b)
-	if len(kept) != 0 {
-		t.Errorf("baseline should cover every current finding, %d remain", len(kept))
+	if visible := (&report.Doc{Findings: kept}).Visible(); len(visible) != 0 {
+		t.Errorf("baseline should cover every current finding, %d remain", len(visible))
 	}
 	if st.MatchedEntries == 0 {
 		t.Error("baseline should match entries")
@@ -348,6 +348,61 @@ func main() {
 	}
 	if !found {
 		t.Errorf("expected private-type-leak finding for PublicLeak, got findings: %+v", res.Findings)
+	}
+}
+
+func TestMembersOfUnusedTypeAreCascadeHidden(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":  "module example.com/double\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"example.com/double/api\"\n\nfunc main() { api.Create(api.CreateRequest{Name: \"a\"}) }\n",
+		"api/api.go": `package api
+
+type CreateRequest struct {
+	Name string
+}
+
+func Create(r CreateRequest) { _ = r.Name }
+
+// LegacyRequest is never used.
+type LegacyRequest struct {
+	ID   string
+	Note string
+}
+
+func (r LegacyRequest) Valid() bool { return r.ID != "" }
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	members := func(fs []*report.Finding) (visible, hidden []string) {
+		for _, f := range fs {
+			if f.Kind != "unused-type" && f.Kind != "unused-field" && f.Kind != "unused-method" {
+				continue
+			}
+			sym, _ := f.Extra["symbol"].(string)
+			if f.Hidden {
+				hidden = append(hidden, sym)
+			} else {
+				visible = append(visible, sym)
+			}
+		}
+		return visible, hidden
+	}
+	doc, a := runAnalysis(t, dir)
+	visible, hidden := members(doc.Findings)
+	if len(visible) != 1 || !strings.Contains(visible[0], "LegacyRequest") || len(hidden) != 2 {
+		t.Errorf("want LegacyRequest shown and Note, Valid hidden; shown %v, hidden %v", visible, hidden)
+	}
+	a.Opts.ShowCascade = true
+	if visible, _ := members(Run(a).Findings); len(visible) != 3 {
+		t.Errorf("--show-cascade should show the type and both members, got %v", visible)
 	}
 }
 
@@ -1719,16 +1774,21 @@ func main() { fmt.Println(server.Run(), server.Name(server.Record{})) }
 	doc, _ := runAnalysis(t, dir)
 
 	var unusedFields []string
+	ghostReported := false
 	for _, f := range doc.Visible() {
 		if f.Kind == "unused-field" {
 			unusedFields = append(unusedFields, f.Path+":"+f.Extra["struct"].(string)+"."+f.Extra["field"].(string))
 		}
+		if f.Kind == "unused-type" && f.Extra["symbol"] == "ghost" {
+			ghostReported = true
+		}
 	}
 	// Greeter and fakeStore get methods from their embedded fields. Record.meta
-	// promotes no method, and ghost is itself dead, so both stay reported.
-	want := "server/server.go:meta.ID server/server.go:Record.meta server/server.go:ghost.UnimplementedGreeterServer"
-	if got := strings.Join(unusedFields, " "); got != want {
-		t.Errorf("unused-field = %q, want %q", got, want)
+	// promotes no method, so it stays reported. ghost is itself dead: it is
+	// reported, and its field is hidden with it.
+	want := "server/server.go:meta.ID server/server.go:Record.meta"
+	if got := strings.Join(unusedFields, " "); got != want || !ghostReported {
+		t.Errorf("unused-field = %q, want %q; ghost reported as unused type: %v", got, want, ghostReported)
 	}
 }
 
