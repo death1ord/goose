@@ -60,6 +60,29 @@ func TestBuildClassifiesTargets(t *testing.T) {
 	}
 }
 
+func TestBuildRemovesHiddenMethodsWithTheirType(t *testing.T) {
+	fixable := []report.Action{{Type: "remove-dead-code", AutoFixable: true}}
+	findings := []*report.Finding{
+		{Kind: "unused-type", Path: "api/api.go", Line: 10, Actions: fixable,
+			Extra: map[string]any{"symbol": "LegacyRequest"}},
+		// The report hides these under the unused type.
+		{Kind: "unused-field", Path: "api/api.go", Line: 12, Hidden: true, Actions: fixable,
+			Extra: map[string]any{"symbol": "Note", "field": "Note", "struct": "LegacyRequest"}},
+		{Kind: "unused-method", Path: "api/valid.go", Line: 3, Hidden: true,
+			Extra: map[string]any{"symbol": "Valid", "method": "Valid", "receiver": "LegacyRequest"}},
+		// Hidden for another reason, and not a method of a removed type.
+		{Kind: "unused-method", Path: "api/conn.go", Line: 3, Hidden: true, Actions: fixable,
+			Extra: map[string]any{"symbol": "Close", "method": "Close", "receiver": "Conn"}},
+	}
+	var got []string
+	for _, tg := range Build("/repo", findings).Targets {
+		got = append(got, tg.Kind+":"+tg.Symbol)
+	}
+	if len(got) != 2 || got[0] != "unused-type:LegacyRequest" || got[1] != "unused-method:Valid" {
+		t.Errorf("want the type and its method Valid removed together, got %v", got)
+	}
+}
+
 func TestDropLinesAndCollapse(t *testing.T) {
 	src := "package a\n\nfunc Keep() {}\n\nfunc Drop() {}\n\nfunc Keep2() {}\n"
 	out := string(dropLines([]byte(src), map[int]bool{5: true}))
@@ -413,5 +436,28 @@ func TestApplyInRootlessGoWork(t *testing.T) {
 	after, _ := os.ReadFile(filepath.Join(dir, "modB", "b.go"))
 	if containsStr(string(after), "DeadInModB") {
 		t.Errorf("DeadInModB should have been removed:\n%s", string(after))
+	}
+}
+
+func TestBuildModuleCompilesNestedModules(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":           "module example.com/app\n\ngo 1.24\n",
+		"main.go":          "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New() }\n",
+		"notify/notify.go": "package notify\n\ntype Client struct{}\n\nfunc New() *Client { return &Client{} }\n",
+		"jobs/reminder/go.mod": "module example.com/app/jobs/reminder\n\ngo 1.24\n\n" +
+			"require example.com/app v0.0.0\n\nreplace example.com/app => ../..\n",
+		// SendReminder was removed from notify; only this nested module notices.
+		"jobs/reminder/main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New().SendReminder() }\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	t.Setenv("GOWORK", "")
+	err := buildModule(dir, nil)
+	if err == nil || !containsStr(err.Error(), "SendReminder") {
+		t.Fatalf("verification should build jobs/reminder and fail on SendReminder, got %v", err)
 	}
 }

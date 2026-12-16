@@ -235,8 +235,8 @@ func TestEndToEndDeadCodeFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	kept, st := ApplyBaseline(doc.Findings, b)
-	if len(kept) != 0 {
-		t.Errorf("baseline should cover every current finding, %d remain", len(kept))
+	if visible := (&report.Doc{Findings: kept}).Visible(); len(visible) != 0 {
+		t.Errorf("baseline should cover every current finding, %d remain", len(visible))
 	}
 	if st.MatchedEntries == 0 {
 		t.Error("baseline should match entries")
@@ -264,6 +264,49 @@ func TestUnusedFileSuppressedByGooseIgnoreFile(t *testing.T) {
 		if f.Kind == "stale-suppression" && f.Path == "orphan/orphan.go" {
 			t.Error("the used suppression must not be stale")
 		}
+	}
+}
+
+func TestNestedModuleUsesKeepRootSymbols(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":  "module example.com/app\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New().SendWelcome() }\n",
+		"notify/notify.go": `package notify
+
+type Client struct{}
+
+func New() *Client { return &Client{} }
+
+func (c *Client) SendWelcome() error { return nil }
+
+func (c *Client) SendReminder() error { return nil }
+
+func (c *Client) SendNever() error { return nil }
+`,
+		"jobs/reminder/go.mod": "module example.com/app/jobs/reminder\n\ngo 1.24\n\n" +
+			"require example.com/app v0.0.0\n\nreplace example.com/app => ../..\n",
+		"jobs/reminder/main.go": "package main\n\nimport \"example.com/app/notify\"\n\nfunc main() { _ = notify.New().SendReminder() }\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	t.Setenv("GOWORK", "")
+	doc, _ := runAnalysis(t, dir)
+	var unused []string
+	for _, f := range doc.Visible() {
+		if f.Kind == "unused-method" {
+			sym, _ := f.Extra["symbol"].(string)
+			unused = append(unused, sym)
+		}
+	}
+	if len(unused) != 1 || !strings.Contains(unused[0], "SendNever") {
+		t.Errorf("want only SendNever unused; jobs/reminder uses SendReminder. Got %v", unused)
 	}
 }
 
@@ -373,6 +416,61 @@ func main() {
 	}
 	if !found {
 		t.Errorf("expected private-type-leak finding for PublicLeak, got findings: %+v", res.Findings)
+	}
+}
+
+func TestMembersOfUnusedTypeAreCascadeHidden(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":  "module example.com/double\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"example.com/double/api\"\n\nfunc main() { api.Create(api.CreateRequest{Name: \"a\"}) }\n",
+		"api/api.go": `package api
+
+type CreateRequest struct {
+	Name string
+}
+
+func Create(r CreateRequest) { _ = r.Name }
+
+// LegacyRequest is never used.
+type LegacyRequest struct {
+	ID   string
+	Note string
+}
+
+func (r LegacyRequest) Valid() bool { return r.ID != "" }
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	members := func(fs []*report.Finding) (visible, hidden []string) {
+		for _, f := range fs {
+			if f.Kind != "unused-type" && f.Kind != "unused-field" && f.Kind != "unused-method" {
+				continue
+			}
+			sym, _ := f.Extra["symbol"].(string)
+			if f.Hidden {
+				hidden = append(hidden, sym)
+			} else {
+				visible = append(visible, sym)
+			}
+		}
+		return visible, hidden
+	}
+	doc, a := runAnalysis(t, dir)
+	visible, hidden := members(doc.Findings)
+	if len(visible) != 1 || !strings.Contains(visible[0], "LegacyRequest") || len(hidden) != 2 {
+		t.Errorf("want LegacyRequest shown and Note, Valid hidden; shown %v, hidden %v", visible, hidden)
+	}
+	a.Opts.ShowCascade = true
+	if visible, _ := members(Run(a).Findings); len(visible) != 3 {
+		t.Errorf("--show-cascade should show the type and both members, got %v", visible)
 	}
 }
 
@@ -583,6 +681,70 @@ func main() {}
 	}
 }
 
+func TestGormV1HooksAreCalledByName(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module testmod\n\ngo 1.24\n\nrequire github.com/jinzhu/gorm v1.9.16\n\nreplace github.com/jinzhu/gorm => ./gorm\n",
+		// A stand-in for gorm v1, which finds hooks with reflect.Value.MethodByName.
+		"gorm/go.mod": "module github.com/jinzhu/gorm\n\ngo 1.24\n",
+		"gorm/gorm.go": `package gorm
+
+type DB struct{}
+
+type Scope struct{}
+
+func Open(dialect string) (*DB, error) { return &DB{}, nil }
+
+func (db *DB) Create(value interface{}) *DB { return db }
+`,
+		"models/user.go": `package models
+
+import "github.com/jinzhu/gorm"
+
+type User struct{ Name string }
+
+func (u *User) BeforeCreate(scope *gorm.Scope) error { return nil }
+
+func (u *User) AfterFind() {}
+
+func (u *User) BeforeCreated() error { return nil }
+`,
+		"main.go": `package main
+
+import (
+	"github.com/jinzhu/gorm"
+
+	"testmod/models"
+)
+
+func main() {
+	db, _ := gorm.Open("postgres")
+	db.Create(&models.User{Name: "a"})
+}
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	doc, _ := runAnalysis(t, dir)
+	var unused []string
+	for _, f := range doc.Visible() {
+		if f.Kind == "unused-method" {
+			sym, _ := f.Extra["symbol"].(string)
+			unused = append(unused, sym)
+		}
+	}
+	// BeforeCreated is not a hook name, so only it stays unused.
+	if len(unused) != 1 || !strings.Contains(unused[0], "BeforeCreated") {
+		t.Errorf("want only BeforeCreated unused, got %v", unused)
+	}
+}
+
 func TestTagExcludedImportsKeepDependencies(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test needs the go command")
@@ -764,6 +926,87 @@ func init() {
 	}
 	if got := kinds["main.go:genuinelyUnusedHelper"]; got != "unused-unexported" {
 		t.Errorf("expected genuinelyUnusedHelper to be unused-unexported, got %q", got)
+	}
+}
+
+// A directory with a package and its external test package: the uses in a
+// tag-excluded external test go to the right package on every run.
+func TestInactiveExternalTestCreditsBothPackages(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":  "module testmod\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"testmod/store\"\n\nfunc main() { _ = store.New().Get() }\n",
+		"store/store.go": `package store
+
+type S struct{ x int }
+
+func New() *S { return &S{} }
+
+func (s *S) Get() int { return s.x }
+
+// SetX is called only by the integration test.
+func (s *S) SetX(v int) { s.x = v }
+
+func (s *S) Reset() { s.x = 0 }
+
+// Version is called only by the dot-import test.
+func Version() string { return "1" }
+`,
+		"store/new_test.go": `package store_test
+
+import (
+	"testing"
+
+	"testmod/store"
+)
+
+func TestNew(t *testing.T) { _ = store.New() }
+
+// newFixture is called only by the integration test.
+func newFixture() *store.S { return store.New() }
+`,
+		"store/set_integration_test.go": `//go:build integration
+
+package store_test
+
+import "testing"
+
+func TestSet(t *testing.T) {
+	s := newFixture()
+	s.SetX(1)
+}
+`,
+		"store/dot_integration_test.go": `//go:build integration
+
+package store_test
+
+import (
+	"testing"
+
+	. "testmod/store"
+)
+
+func TestVersion(t *testing.T) { _ = Version() }
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+
+	doc, _ := runAnalysis(t, dir)
+	kinds := kindsBySymbol(doc)
+	for _, keep := range []string{"store/store.go:SetX", "store/new_test.go:newFixture", "store/store.go:Version"} {
+		if got, bad := kinds[keep]; bad {
+			t.Errorf("%s is used by the integration test, got %q", keep, got)
+		}
+	}
+	if got := kinds["store/store.go:Reset"]; got != "unused-method" {
+		t.Errorf("Reset has no callers and should be unused-method, got %q", got)
 	}
 }
 
@@ -1599,16 +1842,21 @@ func main() { fmt.Println(server.Run(), server.Name(server.Record{})) }
 	doc, _ := runAnalysis(t, dir)
 
 	var unusedFields []string
+	ghostReported := false
 	for _, f := range doc.Visible() {
 		if f.Kind == "unused-field" {
 			unusedFields = append(unusedFields, f.Path+":"+f.Extra["struct"].(string)+"."+f.Extra["field"].(string))
 		}
+		if f.Kind == "unused-type" && f.Extra["symbol"] == "ghost" {
+			ghostReported = true
+		}
 	}
 	// Greeter and fakeStore get methods from their embedded fields. Record.meta
-	// promotes no method, and ghost is itself dead, so both stay reported.
-	want := "server/server.go:meta.ID server/server.go:Record.meta server/server.go:ghost.UnimplementedGreeterServer"
-	if got := strings.Join(unusedFields, " "); got != want {
-		t.Errorf("unused-field = %q, want %q", got, want)
+	// promotes no method, so it stays reported. ghost is itself dead: it is
+	// reported, and its field is hidden with it.
+	want := "server/server.go:meta.ID server/server.go:Record.meta"
+	if got := strings.Join(unusedFields, " "); got != want || !ghostReported {
+		t.Errorf("unused-field = %q, want %q; ghost reported as unused type: %v", got, want, ghostReported)
 	}
 }
 
@@ -1731,5 +1979,61 @@ func main() {
 	// test-only method on a non-test type. Only NeverUsed is dead.
 	if len(unusedMethods) != 1 || unusedMethods[0] != "client/client.go:IsOne.NeverUsed" {
 		t.Errorf("expected only IsOne.NeverUsed as unused-method, got %v", unusedMethods)
+	}
+}
+
+func TestIndirectRequireImportedDirectly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test needs the go command")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod": `module testmod
+
+go 1.24
+
+require github.com/indirect/dep v1.0.0 // indirect
+
+replace github.com/indirect/dep => ./dep
+`,
+		"main.go": `package main
+
+import "github.com/indirect/dep/sub"
+
+func main() { sub.Helper() }
+`,
+		"dep/go.mod": "module github.com/indirect/dep\n\ngo 1.24\n",
+		"dep/sub/sub.go": `package sub
+
+func Helper() {}
+`,
+	}
+	for name, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(body), 0o644)
+	}
+	doc, _ := runAnalysis(t, dir)
+	var got []*report.Finding
+	for _, f := range doc.Findings {
+		if strings.HasSuffix(f.Kind, "-dependency") {
+			got = append(got, f)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("want one dependency finding, got %d: %+v", len(got), got)
+	}
+	f := got[0]
+	if f.Kind != "indirect-dependency" || f.Rule != "indirect-dependencies" || f.Severity != config.Warn {
+		t.Errorf("got kind %q rule %q severity %v, want indirect-dependency, indirect-dependencies, warn", f.Kind, f.Rule, f.Severity)
+	}
+	if f.Path != "main.go" || f.Line != 3 {
+		t.Errorf("got %s:%d, want main.go:3", f.Path, f.Line)
+	}
+	if !strings.Contains(f.Message, "github.com/indirect/dep") || !strings.Contains(f.Message, "// indirect") {
+		t.Errorf("message should name the module and its // indirect marker: %q", f.Message)
+	}
+	if len(f.Actions) != 1 || !strings.Contains(f.Actions[0].Description, "go mod tidy") {
+		t.Errorf("action should suggest go mod tidy: %+v", f.Actions)
 	}
 }

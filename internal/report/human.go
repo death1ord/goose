@@ -13,7 +13,7 @@ var sectionOrder = []string{
 	"unused-file", "unused-export", "unused-unexported", "unused-type",
 	"unused-field", "unused-method", "unused-constant", "unused-variable",
 	"unused-dependency", "unused-test-dependency", "unlisted-dependency",
-	"unresolved-import", "duplicate-export", "circular-dependency",
+	"indirect-dependency", "unresolved-import", "duplicate-export", "circular-dependency",
 	"package-cycle", "boundary-violation", "boundary-coverage", "policy-violation",
 	"stale-suppression", "missing-suppression-reason",
 }
@@ -65,8 +65,8 @@ func identityField(f *Finding) string {
 	for _, key := range []string{"symbol", "export_name", "type_name", "member", "field", "method", "package_name", "specifier", "name"} {
 		if v, ok := f.Extra[key]; ok && fmt.Sprint(v) != "" {
 			s := fmt.Sprint(v)
-			if key == "package_name" {
-				s += " (" + fmt.Sprint(f.Extra["location"]) + ")"
+			if loc, ok := f.Extra["location"]; ok && key == "package_name" {
+				s += " (" + fmt.Sprint(loc) + ")"
 			}
 			return s
 		}
@@ -239,7 +239,7 @@ var tailNouns = map[string]string{
 	"unused-constant": "constant", "unused-variable": "variable",
 	"unused-dependency": "dependency", "unused-test-dependency": "test dependency",
 	"unlisted-dependency": "unlisted dependency", "unresolved-import": "unresolved import",
-	"duplicate-export": "duplicate export", "circular-dependency": "cycle",
+	"indirect-dependency": "indirect dependency", "duplicate-export": "duplicate export", "circular-dependency": "cycle",
 	"package-cycle": "package cycle", "boundary-violation": "boundary violation",
 	"boundary-coverage": "unassigned file",
 	"policy-violation":  "policy violation", "stale-suppression": "stale suppression",
@@ -388,7 +388,7 @@ func (d *Doc) Markdown(withDetails bool, marker string) string {
 		}
 	}
 	if d.CascadeHidden > 0 {
-		fmt.Fprintf(&b, "\n_%d findings in unused files are hidden; use `--show-cascade` to list them._\n", d.CascadeHidden)
+		fmt.Fprintf(&b, "\n_%d findings inside unused files and types are hidden; use `--show-cascade` to list them._\n", d.CascadeHidden)
 	}
 	if marker != "" {
 		fmt.Fprintf(&b, "\n<!-- goose: %s -->\n", marker)

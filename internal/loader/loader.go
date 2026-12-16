@@ -17,11 +17,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/semver"
 	"golang.org/x/tools/go/gcexportdata"
 	"golang.org/x/tools/go/packages"
 )
@@ -34,6 +36,8 @@ type Module struct {
 	// Requires lists every direct (non-indirect) required module path, used
 	// by dependency analysis.
 	Requires []string
+	// IndirectRequires lists the module paths required with // indirect.
+	IndirectRequires []string
 	// Replaces lists the module paths a replace directive redirects.
 	Replaces []string
 	// Tools lists Go 1.24+ `tool` directive package paths declared in go.mod.
@@ -46,8 +50,12 @@ type Module struct {
 	Vendor bool
 	// WorkFile is the resolved go.work file path, if workspace mode is active.
 	WorkFile string
-	// Workspaces lists go.work use directories when present.
+	// Workspaces lists go.work use directories when present, or else this
+	// module and Nested, which load through a temporary go.work.
 	Workspaces []string
+	// Nested lists the directories of nested modules that replace this module
+	// with its own directory, when there is no go.work.
+	Nested []string
 	// WorkspaceModules holds parsed go.mod metadata for each go.work member module.
 	WorkspaceModules []Module
 }
@@ -145,11 +153,91 @@ func FindModule(dir string) (Module, error) {
 		}
 		m = parsed
 		m.WorkFile, m.Workspaces = findWork(absDir)
+		if m.WorkFile == "" && cur == absDir {
+			if m.Nested = nestedModules(m); len(m.Nested) > 0 {
+				m.Workspaces = append([]string{m.Dir}, m.Nested...)
+			}
+		}
 		if len(m.Workspaces) > 0 {
 			m.WorkspaceModules = parseWorkspaceModules(m.Workspaces)
 		}
 		return m, nil
 	}
+}
+
+// nestedModules returns the directories under m.Dir whose go.mod replaces m
+// with m.Dir, so they build against this checkout and can use symbols that
+// nothing in m uses. They are left out when GOWORK=off, when GOFLAGS sets -mod
+// (workspace mode rejects most values) and when a vendor directory would be
+// bypassed.
+func nestedModules(m Module) []string {
+	if m.Path == "" || m.Vendor || os.Getenv("GOWORK") == "off" || strings.Contains(os.Getenv("GOFLAGS"), "-mod=") {
+		return nil
+	}
+	var out []string
+	_ = filepath.WalkDir(m.Dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() || path == m.Dir {
+			return nil
+		}
+		if name := d.Name(); name == "vendor" || name == "testdata" || name == "node_modules" ||
+			strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			return filepath.SkipDir
+		}
+		gomod := filepath.Join(path, "go.mod")
+		data, rerr := os.ReadFile(gomod)
+		if rerr != nil {
+			return nil
+		}
+		f, perr := modfile.Parse(gomod, data, nil)
+		if perr != nil {
+			return nil
+		}
+		for _, r := range f.Replace {
+			target := r.New.Path
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(path, target)
+			}
+			if r.Old.Path == m.Path && r.New.Version == "" && filepath.Clean(target) == m.Dir {
+				if _, verr := os.Stat(filepath.Join(path, "vendor")); verr != nil {
+					out = append(out, path)
+				}
+				break
+			}
+		}
+		return nil
+	})
+	return out
+}
+
+// workEnv returns the environment for go list: nil, which means the current
+// one, or, when mod has Nested modules, one whose GOWORK names a temporary
+// go.work that uses them. Call cleanup once go list is done.
+func workEnv(mod Module) (env []string, cleanup func(), err error) {
+	if len(mod.Nested) == 0 {
+		return nil, func() {}, nil
+	}
+	dir, err := os.MkdirTemp("", "goose-work-")
+	if err != nil {
+		return nil, nil, err
+	}
+	goVersion := "1.18"
+	for _, m := range append([]Module{mod}, mod.WorkspaceModules...) {
+		if m.GoVersion != "" && semver.Compare("v"+m.GoVersion, "v"+goVersion) > 0 {
+			goVersion = m.GoVersion
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "go %s\n\nuse (\n", goVersion)
+	for _, ws := range mod.Workspaces {
+		fmt.Fprintf(&b, "\t%s\n", strconv.Quote(ws))
+	}
+	b.WriteString(")\n")
+	work := filepath.Join(dir, "go.work")
+	if err := os.WriteFile(work, []byte(b.String()), 0o644); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, err
+	}
+	return append(os.Environ(), "GOWORK="+work), func() { _ = os.RemoveAll(dir) }, nil
 }
 
 func parseGoModFile(dir, candidate string, data []byte) (Module, error) {
@@ -168,6 +256,7 @@ func parseGoModFile(dir, candidate string, data []byte) (Module, error) {
 	seen := map[string]bool{}
 	for _, req := range f.Require {
 		if req.Indirect {
+			m.IndirectRequires = append(m.IndirectRequires, req.Mod.Path)
 			continue
 		}
 		if !seen[req.Mod.Path] {
@@ -266,8 +355,13 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 		return nil, err
 	}
 	if len(opts.Patterns) == 0 {
-		opts.Patterns = defaultLoadPatterns(opts.Dir, mod)
+		opts.Patterns = LoadPatterns(opts.Dir, mod)
 	}
+	env, cleanup, err := workEnv(mod)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
 	cfg := &packages.Config{
 		// No NeedDeps: dependencies take their types from export data instead
 		// of being parsed and type-checked from source, which dominated memory.
@@ -276,6 +370,7 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 			packages.NeedImports | packages.NeedExportFile | packages.NeedTypes |
 			packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
 		Dir:     opts.Dir,
+		Env:     env,
 		Tests:   opts.Tests,
 		Context: ctx,
 	}
@@ -350,8 +445,11 @@ func Load(ctx context.Context, opts Options) (*Loaded, error) {
 	return out, nil
 }
 
-func defaultLoadPatterns(dir string, mod Module) []string {
-	if mod.Path != "" || len(mod.Workspaces) == 0 {
+// LoadPatterns returns the go list patterns for dir: ./... for a module, plus
+// the workspace modules inside dir. A workspace without a module at dir loads
+// all of its modules.
+func LoadPatterns(dir string, mod Module) []string {
+	if len(mod.Workspaces) == 0 {
 		return []string{"./..."}
 	}
 	absDir, err := filepath.Abs(dir)
@@ -370,6 +468,9 @@ func defaultLoadPatterns(dir string, mod Module) []string {
 			case !strings.HasPrefix(rel, ".."):
 				pat = "./" + rel + "/..."
 			default:
+				if mod.Path != "" {
+					continue // a parent go.work: stay inside this module's tree
+				}
 				pat = rel + "/..."
 			}
 		} else {
@@ -379,6 +480,9 @@ func defaultLoadPatterns(dir string, mod Module) []string {
 			seen[pat] = true
 			patterns = append(patterns, pat)
 		}
+	}
+	if mod.Path != "" && !seen["./..."] {
+		patterns = append([]string{"./..."}, patterns...)
 	}
 	if len(patterns) == 0 {
 		return []string{"./..."}
@@ -678,8 +782,13 @@ func LoadMeta(ctx context.Context, opts Options) (*Loaded, error) {
 		return nil, err
 	}
 	if len(opts.Patterns) == 0 {
-		opts.Patterns = defaultLoadPatterns(opts.Dir, mod)
+		opts.Patterns = LoadPatterns(opts.Dir, mod)
 	}
+	env, cleanup, err := workEnv(mod)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
 	cfg := &packages.Config{
 		// Metadata + export files only (no NeedSyntax/NeedTypes/NeedTypesInfo):
 		// NeedDeps here populates dep.PkgPath, dep.Imports, and dep.ExportFile
@@ -687,6 +796,7 @@ func LoadMeta(ctx context.Context, opts Options) (*Loaded, error) {
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
 			packages.NeedImports | packages.NeedDeps | packages.NeedExportFile | packages.NeedModule,
 		Dir:     opts.Dir,
+		Env:     env,
 		Tests:   opts.Tests,
 		Context: ctx,
 	}

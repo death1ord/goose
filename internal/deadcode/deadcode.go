@@ -37,7 +37,7 @@ type Options struct {
 	// FixExports allows goose fix to auto-remove exported symbols and files
 	// outside internal/ and main packages.
 	FixExports bool
-	// ShowCascade lists findings that an unused file would otherwise hide.
+	// ShowCascade lists findings that an unused file or type would otherwise hide.
 	ShowCascade bool
 	// Std is the resolved Go standard-library package set. When nil, deadcode
 	// falls back to the dot-in-first-element heuristic.
@@ -169,6 +169,14 @@ func Run(a *Analysis) *Result {
 	publicTypes, publicEmbedded := a.computePublicSurface(entries)
 	live := a.computeLiveEntities(entries, publicTypes, publicEmbedded, consumed)
 	fixExports := a.Opts.FixExports || a.Cfg.Fix.IncludeExports
+	// Fields and methods of a type reported as unused go with it, like the
+	// symbols of an unused file.
+	type member struct {
+		f     *report.Finding
+		owner string
+	}
+	deadTypes := map[string]bool{}
+	var members []member
 	for _, e := range sortedEntities(a.Proj) {
 		if e.Local || e.InterfaceMethod {
 			continue
@@ -223,7 +231,19 @@ func Run(a *Analysis) *Result {
 			f.Hidden = true
 			r.CascadeHidden++
 		}
+		switch e.Kind {
+		case facts.KindType:
+			deadTypes[e.PkgPath+"."+e.Name] = true
+		case facts.KindField, facts.KindMethod:
+			members = append(members, member{f, e.PkgPath + "." + e.Recv})
+		}
 		r.Findings = append(r.Findings, f)
+	}
+	for _, m := range members {
+		if !m.f.Hidden && deadTypes[m.owner] && !a.Opts.ShowCascade {
+			m.f.Hidden = true
+			r.CascadeHidden++
+		}
 	}
 
 	// 3. Dependencies, imports, and API rules.
@@ -911,9 +931,9 @@ func exprRequiresIgnore(x constraint.Expr) bool {
 }
 
 func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string, mods []facts.ModuleInfo) {
-	rule := "unlisted-dependencies"
-	sev := a.Cfg.RuleSeverity(rule, "")
-	if sev == config.Off {
+	unlistedSev := a.Cfg.RuleSeverity("unlisted-dependencies", "")
+	indirectSev := a.Cfg.RuleSeverity("indirect-dependencies", "")
+	if unlistedSev == config.Off && indirectSev == config.Off {
 		return
 	}
 	internalPkgs := make(map[string]bool, len(a.Proj.Files))
@@ -931,19 +951,31 @@ func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string, mods 
 		if a.IgnoreDependency(ipath) || a.IgnoreSpecifier(ipath) {
 			continue
 		}
-		covered := false
+		direct, indirect := "", ""
 		for _, mod := range mods {
-			for _, req := range mod.Requires {
-				if ipath == req || strings.HasPrefix(ipath, req+"/") {
-					covered = true
-					break
-				}
+			if direct == "" {
+				direct = requireFor(ipath, mod.Requires)
 			}
-			if covered {
-				break
+			if indirect == "" {
+				indirect = requireFor(ipath, mod.IndirectRequires)
 			}
 		}
-		if covered {
+		if direct != "" {
+			continue
+		}
+		kind, rule, sev := "unlisted-dependency", "unlisted-dependencies", unlistedSev
+		msg := fmt.Sprintf("Import %s is not declared in go.mod", ipath)
+		action := report.Action{Type: "add-dependency", Description: "Run go get " + ipath + ".",
+			Extra: map[string]any{"package": ipath}}
+		if indirect != "" {
+			// The build works and go get leaves go.mod as it is; only go mod
+			// tidy drops the stale marker.
+			kind, rule, sev = "indirect-dependency", "indirect-dependencies", indirectSev
+			msg = fmt.Sprintf("Module %s is imported here, but go.mod requires it only as // indirect", indirect)
+			action = report.Action{Type: "tidy-dependency", Description: "Run go mod tidy.",
+				Extra: map[string]any{"package": indirect}}
+		}
+		if sev == config.Off {
 			continue
 		}
 		for _, rel := range files {
@@ -959,20 +991,27 @@ func (r *Result) reportUnlisted(a *Analysis, imported map[string][]string, mods 
 				}
 			}
 			f := &report.Finding{
-				Kind: "unlisted-dependency", Rule: rule, Path: ff.Rel, Line: line, Col: col,
-				Message:  fmt.Sprintf("Import %s is not declared in go.mod", ipath),
+				Kind: kind, Rule: rule, Path: ff.Rel, Line: line, Col: col,
+				Message:  msg,
 				Severity: sev,
-				ID:       report.Fingerprint("unlisted-dependency", ff.Rel, ipath),
+				ID:       report.Fingerprint(kind, ff.Rel, ipath),
 				Extra:    map[string]any{"package_name": ipath, "specifier": ipath},
-				Actions: []report.Action{{
-					Type: "add-dependency", Description: "Run go get " + ipath + ".",
-					AutoFixable: false, Extra: map[string]any{"package": ipath},
-				}},
+				Actions:  []report.Action{action},
 			}
 			r.Findings = append(r.Findings, f)
 			break // one finding per import path, like fallow
 		}
 	}
+}
+
+// requireFor returns the entry of reqs whose module contains ipath, or "".
+func requireFor(ipath string, reqs []string) string {
+	for _, req := range reqs {
+		if ipath == req || strings.HasPrefix(ipath, req+"/") {
+			return req
+		}
+	}
+	return ""
 }
 
 func matchesAnyModulePath(ipath string, mods []facts.ModuleInfo) bool {

@@ -1730,7 +1730,7 @@ var deadCodeCategoryFilters = map[string]map[string]bool{
 	"--unused-fields":      {"unused-fields": true, "unused-field": true},
 	"--unused-methods":     {"unused-methods": true, "unused-method": true},
 	"--unused-deps":        {"unused-dependencies": true, "unused-test-dependencies": true, "unused-dependency": true, "unused-test-dependency": true},
-	"--unlisted-deps":      {"unlisted-dependencies": true, "unlisted-dependency": true},
+	"--unlisted-deps":      {"unlisted-dependencies": true, "unlisted-dependency": true, "indirect-dependencies": true, "indirect-dependency": true},
 	"--unresolved":         {"unresolved-imports": true, "unresolved-import": true},
 	"--stale-suppressions": {"stale-suppressions": true, "stale-suppression": true},
 }
@@ -2115,6 +2115,7 @@ var explanations = map[string]string{
 	"unused-dependency":          "A dependency is unused when no file imports it. Test-only imports\ncount as used in non-production runs.",
 	"unused-test-dependency":     "A dependency is only imported from _test.go files and never from\nproduction code.",
 	"unlisted-dependency":        "An import is unlisted when its module path does not appear in any\ngo.mod require of the project.",
+	"indirect-dependency":        "An imported module is required in go.mod only as // indirect. The\nbuild works; go mod tidy removes the stale marker.",
 	"unresolved-import":          "An import is unresolved when go list cannot find it. Generate it,\nvendor it, or add it to ignoreUnresolvedImports.",
 	"duplicate-export":           "Multiple packages export identically named symbols (off by default in Go).",
 	"private-type-leak":          "An exported function, method, or variable exposes an unexported type\nin its public signature.",
