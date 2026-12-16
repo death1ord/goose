@@ -396,6 +396,7 @@ type Config struct {
 	UsedClassMembers     []json.RawMessage    `json:"usedClassMembers"`
 	PublicPackages       []string             `json:"publicPackages"`
 	Polyrepo             bool                 `json:"polyrepo"`
+	Consumers            []string             `json:"consumers"` // dirs of modules that import this one; their names replace package roots
 	DynamicallyLoaded    []string             `json:"dynamicallyLoaded"`
 	MarkupExtensions     []string             `json:"markupExtensions"`
 	Duplicates           Duplicates           `json:"duplicates"`

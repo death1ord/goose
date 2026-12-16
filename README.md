@@ -156,6 +156,12 @@ Pure library modules (including ones with auxiliary `examples/`, `tools/`, `scri
 goose --polyrepo                   # Treat non-internal, non-cmd packages as public API roots
 ```
 
+To keep only the API that other modules really use, point goose at their checkouts. It parses their Go files (syntax only) and counts a name as used when a file that imports one of your packages names it: `store.Open`, or a method or field in a selector or composite-literal key. Checkouts of your own module are skipped. `consumers` replaces the package-level guess of `--polyrepo` and of library detection:
+
+```sh
+goose --polyrepo --consumers '../*'   # or "consumers": ["../*"] in the config
+```
+
 For fine-grained control, `publicPackages` also supports `!` negation globs (e.g. `["**", "!cmd/**", "!**/internal/**"]`), and exported types/interfaces referenced in a public package's signatures or embedded types are preserved transitively across the repo.
 
 ### Profile-Guided Hot-Path Weighting (`--pprof`)

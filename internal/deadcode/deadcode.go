@@ -87,21 +87,27 @@ func Run(a *Analysis) *Result {
 			s.Used = false
 		}
 	}
-	reached := a.Graph.ReachablePackages(a.Cfg, !a.Opts.Production)
+	consumed, consumedPkgs := a.consumerUses()
+	reached := a.Graph.ReachablePackages(a.Cfg, !a.Opts.Production, consumedPkgs...)
 	entries := map[string]bool{}
 	for _, p := range a.Graph.EntryPackages(a.Cfg) {
 		entries[p] = true
 	}
+	libs := a.Graph.LibraryModules(a.Cfg)
 	var libMods []string
-	for mod := range a.Graph.LibraryModules(a.Cfg) {
+	for mod := range libs {
 		libMods = append(libMods, mod)
 	}
 	sort.Strings(libMods)
 	for _, mod := range libMods {
-		r.Diags = append(r.Diags, report.Diag{
+		d := report.Diag{
 			Path: mod, Kind: "library-module",
 			Message: "No main package found; treating the module as a library with its non-internal packages as entry points. Set publicPackages to choose them.",
-		})
+		}
+		if a.Cfg.Polyrepo {
+			d.Message = fmt.Sprintf("--polyrepo treats every non-internal package of the module as public API (%d). Set consumers or publicPackages to narrow it.", len(libs[mod]))
+		}
+		r.Diags = append(r.Diags, d)
 	}
 	a.compileMatchers()
 
@@ -161,7 +167,7 @@ func Run(a *Analysis) *Result {
 
 	// 2. Symbols.
 	publicTypes, publicEmbedded := a.computePublicSurface(entries)
-	live := a.computeLiveEntities(entries, publicTypes, publicEmbedded)
+	live := a.computeLiveEntities(entries, publicTypes, publicEmbedded, consumed)
 	fixExports := a.Opts.FixExports || a.Cfg.Fix.IncludeExports
 	// Fields and methods of a type reported as unused go with it, like the
 	// symbols of an unused file.
@@ -388,7 +394,7 @@ func (a *Analysis) isPublicAPIEntity(e *facts.Entity, entries map[string]bool, p
 
 // computeLiveEntities computes entity liveness, eliminating mutually recursive
 // and transitive dead unexported call/reference cycles (e.g. deadA <-> deadB).
-func (a *Analysis) computeLiveEntities(entries map[string]bool, publicTypes, publicEmbedded map[facts.Key]bool) map[facts.Key]bool {
+func (a *Analysis) computeLiveEntities(entries map[string]bool, publicTypes, publicEmbedded, consumed map[facts.Key]bool) map[facts.Key]bool {
 	baseAlive := map[facts.Key]bool{}
 	usesByKey := map[facts.Key][]facts.UseSite{}
 	for k, e := range a.Proj.Entities {
@@ -399,7 +405,7 @@ func (a *Analysis) computeLiveEntities(entries map[string]bool, publicTypes, pub
 			baseAlive[k] = true
 			continue
 		}
-		if e.TestFile && isRootTestName(e.Name) {
+		if (e.TestFile && isRootTestName(e.Name)) || consumed[k] {
 			baseAlive[k] = true
 			continue
 		}
@@ -432,7 +438,7 @@ func (a *Analysis) computeLiveEntities(entries map[string]bool, publicTypes, pub
 		}
 		isPromotedPublic := e.Exported && e.Recv != "" && (publicTypes[facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)] || publicEmbedded[facts.MakeKey(facts.KindType, e.PkgPath, "", e.Recv)])
 		if (e.Func != nil && (e.Func.IsMain || e.Func.IsInit)) ||
-			(e.TestFile && isRootTestName(e.Name)) ||
+			(e.TestFile && isRootTestName(e.Name)) || consumed[k] ||
 			isPromotedPublic ||
 			(e.Exported && (e.Recv == "" || ast.IsExported(e.Recv)) && (baseAlive[k] || entries[e.PkgPath])) {
 			enqueue(k)
@@ -1516,7 +1522,8 @@ func (a *Analysis) isPublicPackage(pkgPath, rel string) bool {
 		}
 		return matched
 	}
-	if a.Cfg.Polyrepo {
+	// Consumers name the public API themselves, in place of this guess.
+	if a.Cfg.Polyrepo && len(a.Cfg.Consumers) == 0 {
 		if strings.Contains("/"+pkgPath+"/", "/internal/") {
 			return false
 		}
